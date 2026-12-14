@@ -1232,7 +1232,7 @@ def load_musa_hash_ext():
 
     from torch_musa.utils.musa_extension import load_inline
 
-    if "TORCH_MUSA_ARCH_LIST" not in os.environ and torch.musa.is_available():
+    if os.environ.get("NEDO_MUSA_MULTIARCH") != "1" and torch.musa.is_available():
         props = torch.musa.get_device_properties(torch.musa.current_device())
         os.environ["TORCH_MUSA_ARCH_LIST"] = f"{props.major}.{props.minor}"
     build_dir.mkdir(parents=True, exist_ok=True)

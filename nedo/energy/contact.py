@@ -2,6 +2,7 @@ import torch
 import warp as wp
 
 from ..collision.body import triangle_closest_point
+from ..collision.musa_cull import load_musa_cull_ext
 from ..warp_utils import warp_stream
 
 wp.set_module_options({"enable_backward": False})
@@ -170,6 +171,30 @@ def cross_contact(joint, cloth, body, stiffness, *, gradient: bool,
         previous = current
     if radius is None:
         radius = model.config.body_contact_radius
+    if cloth.device.type == "musa":
+        ext = load_musa_cull_ext()
+        cur_c = current if current.is_contiguous() else current.contiguous()
+        prev_c = previous if previous.is_contiguous() else previous.contiguous()
+        sp = int(torch.musa.current_stream(cloth.device).musa_stream)
+        smoothing = float(model.config.friction_eps * model.config.dt)
+        edge_eps = float(joint.solver_config.edge_eps)
+        if gradient:
+            output = torch.zeros_like(cloth) if out is None else out
+            ext.musa_cross_contact_gradient(
+                cur_c, prev_c, model.faces_i32, model.edges_i32,
+                pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b,
+                int(len(cloth)), float(radius), float(stiffness), float(friction),
+                smoothing, edge_eps, output, sp,
+            )
+            return output
+        total_buf = cloth.new_zeros(1)
+        ext.musa_cross_contact_value(
+            cur_c, prev_c, model.faces_i32, model.edges_i32,
+            pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b,
+            int(len(cloth)), float(radius), float(stiffness), float(friction),
+            smoothing, edge_eps, total_buf, sp,
+        )
+        return total_buf.squeeze(0)
     if gradient:
         output = torch.zeros_like(cloth) if out is None else out
         kernel = _cross_contact_gradient

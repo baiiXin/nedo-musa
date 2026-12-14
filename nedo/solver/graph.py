@@ -400,6 +400,8 @@ class IterationGraph:
         torch._foreach_copy_(targets, sources)
         self.load_controls(control)
         self.status[ITER_INDEX].fill_(state.iteration)
+        self.status[_REFRESH].zero_()
+        self.status[_OVERFLOW].zero_()
         self.status[_UPDATED].zero_()
         self.prepare_pending.zero_()
         self.finish_flag.zero_()

@@ -278,52 +278,64 @@ class DAT:
         ee_n = pairs.edge_a.numel()
         self._ensure_active_buffers(vt_n, ee_n, current.device)
 
+        if self._musa_cull_ext is not None:
+            narrow_max = (self.launcher.max_blocks // 4) * 256 if self.launcher.max_blocks else 0
+            sp = int(torch.musa.current_stream(current.device).musa_stream)
+            has_pc = isinstance(pair_counts, torch.Tensor)
+            pc_t = pair_counts if has_pc else self._empty_counts
+            ref_c = snapshot.reference if snapshot.reference.is_contiguous() else snapshot.reference.contiguous()
+            prop_c = proposed if proposed.is_contiguous() else proposed.contiguous()
+            cur_c = current if current.is_contiguous() else current.contiguous()
+            self._musa_cull_ext.musa_dat_project(
+                ref_c,
+                prop_c,
+                cur_c,
+                self._displacement,
+                self._fractions,
+                positions,
+                refresh,
+                self._faces_i32,
+                self._edges_i32,
+                self._vert_qbounds,
+                self._face_qbounds,
+                self._edge_qbounds,
+                pairs.vertex_ids,
+                pairs.face_ids,
+                pairs.edge_a,
+                pairs.edge_b,
+                pc_t,
+                has_pc,
+                self._active_vt,
+                self._active_ee,
+                self._active_counts,
+                float(self.gamma),
+                float(self.radius),
+                float(self.radius * (1.0 - 1.0e-6)),
+                int(track_moved_from),
+                int(narrow_max),
+                sp,
+            )
+            return Projection(positions, refresh)
+
         with wp.ScopedStream(warp_stream(current.device), sync_enter=False, sync_exit=False):
             narrow_max = (self.launcher.max_blocks // 4) * 256 if self.launcher.max_blocks else 0
-            if self._musa_cull_ext is not None:
-                sp = int(torch.musa.current_stream(current.device).musa_stream)
-                has_pc = isinstance(pair_counts, torch.Tensor)
-                pc_t = pair_counts if has_pc else self._empty_counts
-                self._musa_cull_ext.musa_dat_init_and_cull(
-                    proposed.contiguous(),
-                    current.contiguous(),
-                    self._displacement,
-                    self._fractions,
-                    refresh,
-                    self._faces_i32,
-                    self._edges_i32,
-                    self._vert_qbounds,
-                    self._face_qbounds,
-                    self._edge_qbounds,
-                    pairs.vertex_ids,
-                    pairs.face_ids,
-                    pairs.edge_a,
-                    pairs.edge_b,
-                    pc_t,
-                    has_pc,
-                    self._active_vt,
-                    self._active_ee,
-                    self._active_counts,
-                    sp,
-                )
-            else:
-                self.launcher.launch(_init_projection, len(current), [
-                    (proposed, wp.vec3), origin_arg, self._disp_wp,
-                    self._vert_bounds_wp, self._fractions_wp, refresh, self._active_counts_wp])
-                if vt_n or ee_n:
-                    nf = len(self._faces_i32) if vt_n else 0
-                    ne = len(self._edges_i32) if ee_n else 0
-                    fb_wp = self._face_bounds_wp if vt_n else self._empty_bounds_wp
-                    eb_wp = self._edge_bounds_wp if ee_n else self._empty_bounds_wp
-                    self.launcher.launch(_build_prim_bounds, max(nf, ne), inputs=[
-                        origin_arg, self._disp_wp, self._faces_wp, self._edges_wp, fb_wp, eb_wp])
-                    max_threads = self.launcher.max_blocks * 256
-                    max_pairs = max(vt_n, ee_n)
-                    cull_stride = min(max_pairs, max_threads) if max_threads else max_pairs
-                    self.launcher.launch(_cull_pairs, cull_stride, inputs=[
-                        self._vert_bounds_wp, fb_wp, eb_wp,
-                        pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b,
-                        counts_arg, cull_stride, self._active_vt_wp, self._active_ee_wp, self._active_counts_wp])
+            self.launcher.launch(_init_projection, len(current), [
+                (proposed, wp.vec3), origin_arg, self._disp_wp,
+                self._vert_bounds_wp, self._fractions_wp, refresh, self._active_counts_wp])
+            if vt_n or ee_n:
+                nf = len(self._faces_i32) if vt_n else 0
+                ne = len(self._edges_i32) if ee_n else 0
+                fb_wp = self._face_bounds_wp if vt_n else self._empty_bounds_wp
+                eb_wp = self._edge_bounds_wp if ee_n else self._empty_bounds_wp
+                self.launcher.launch(_build_prim_bounds, max(nf, ne), inputs=[
+                    origin_arg, self._disp_wp, self._faces_wp, self._edges_wp, fb_wp, eb_wp])
+                max_threads = self.launcher.max_blocks * 256
+                max_pairs = max(vt_n, ee_n)
+                cull_stride = min(max_pairs, max_threads) if max_threads else max_pairs
+                self.launcher.launch(_cull_pairs, cull_stride, inputs=[
+                    self._vert_bounds_wp, fb_wp, eb_wp,
+                    pairs.vertex_ids, pairs.face_ids, pairs.edge_a, pairs.edge_b,
+                    counts_arg, cull_stride, self._active_vt_wp, self._active_ee_wp, self._active_counts_wp])
             if vt_n:
                 n_stride = min(vt_n, narrow_max) if narrow_max else vt_n
                 self.launcher.launch(_vt_truncate, n_stride, inputs=[

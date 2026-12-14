@@ -2,6 +2,7 @@
 import torch
 import warp as wp
 
+from ..collision.musa_cull import load_musa_cull_ext
 from ..warp_utils import KernelLauncher, from_torch, warp_stream
 
 wp.set_module_options({"enable_backward": False})
@@ -79,27 +80,46 @@ class TetEnergy:
         self._tets_wp = from_torch(self._tets_i32)
         self._dm_inv_wp = from_torch(self._dm_inv, dtype=wp.mat33)
         self._volume_wp = from_torch(self._volume)
+        self._musa_cull_ext = load_musa_cull_ext() if model.rest.device.type == "musa" else None
 
     @torch.no_grad()
     def evaluate(self, candidate, *args, **kwargs):
         value, terms = self.base.evaluate(candidate, *args, **kwargs)
-        values = candidate.new_empty(len(self._tets_i32))
-        with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
-            self.launcher.launch(
-                _tet_energy,
-                len(self._tets_i32),
-                inputs=[
-                    (candidate, wp.vec3), self._tets_wp, self._dm_inv_wp, self._volume_wp,
-                    self.mu, self.lam, values,
-                ],
+        if self._musa_cull_ext is not None:
+            cand_c = candidate if candidate.is_contiguous() else candidate.contiguous()
+            elastic_buf = cand_c.new_zeros(1)
+            sp = int(torch.musa.current_stream(cand_c.device).musa_stream)
+            self._musa_cull_ext.musa_tet_energy(
+                cand_c, self._tets_i32, self._dm_inv, self._volume,
+                float(self.mu), float(self.lam), elastic_buf, sp,
             )
-        elastic = values.sum()
+            elastic = elastic_buf.squeeze(0)
+        else:
+            values = candidate.new_empty(len(self._tets_i32))
+            with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
+                self.launcher.launch(
+                    _tet_energy,
+                    len(self._tets_i32),
+                    inputs=[
+                        (candidate, wp.vec3), self._tets_wp, self._dm_inv_wp, self._volume_wp,
+                        self.mu, self.lam, values,
+                    ],
+                )
+            elastic = values.sum()
         terms["tet_elasticity"] = elastic
         return value + elastic, terms
 
     @torch.no_grad()
     def gradient(self, candidate, *args, **kwargs):
         gradient = self.base.gradient(candidate, *args, **kwargs)
+        if self._musa_cull_ext is not None:
+            cand_c = candidate if candidate.is_contiguous() else candidate.contiguous()
+            sp = int(torch.musa.current_stream(cand_c.device).musa_stream)
+            self._musa_cull_ext.musa_tet_gradient(
+                cand_c, self._tets_i32, self._dm_inv, self._volume,
+                float(self.mu), float(self.lam), gradient, sp,
+            )
+            return gradient
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
             self.launcher.launch(
                 _tet_gradient,

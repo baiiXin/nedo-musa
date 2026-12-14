@@ -1,6 +1,6 @@
 # NeDO-MUSA
 
-**NeDO-MUSA** is a native **Moore Threads MUSA** implementation of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo) for MTT S4000 / S5000 GPUs. It replaces CUDA/Triton-specific bottlenecks with `muBLAS` FP16 TensorCore GEMMs, custom `mcc -O3` 128-lane warp C++ extensions, and hardware conditional `MUSAGraph` execution while preserving full CLI, YAML configuration, and `.pt` checkpoint drop-in compatibility—completing all 15 official examples within **7.58×** of an NVIDIA RTX 4090 (**7.17×** across the 14 standard scenes, up to **186×** faster than framework-only portable execution on the same MTT S4000) with zero bad edges, and accelerating self-supervised training to **~33–45 ms/step** (~4.5–5.5 hours for 500,000 steps).
+**NeDO-MUSA** is a native **Moore Threads MUSA** implementation of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo) for MTT S4000 / S5000 GPUs. It replaces CUDA/Triton-specific bottlenecks with `muBLAS` FP16 TensorCore GEMMs, register-bounded `mcc -O3` 128-lane warp C++ extensions, and hardware conditional `MUSAGraph` execution while preserving full CLI, YAML configuration, and `.pt` checkpoint drop-in compatibility—completing all 15 official examples within **7.5×** of an NVIDIA RTX 4090 (**~7.1×** across the 14 standard scenes, up to **188×** faster than framework-only portable execution on the same MTT S4000) with zero bad edges, and completing full **500,000-step** self-supervised training on a single MTT S4000 in **4h51m** (**34.99 ms/step** end-to-end; **15/15** official examples including `kick` pass with zero bad edges on the resulting self-trained `weights_500000.pt`).
 
 [Official NeDO Repo](https://github.com/zhojyu/nedo) | [Project Page](https://zhoujingyu.com/nedo/) | [Paper](https://zhoujingyu.com/nedo.pdf) | [Video (YouTube)](https://www.youtube.com/watch?v=L8yE6wU7ZVw) | [Video (BiliBili)](https://www.bilibili.com/video/BV1CiCwzBE62)
 
@@ -13,8 +13,8 @@
 | Deep Learning Runtime | PyTorch 2.x (`cuda`) + `torch.compile` | PyTorch + `torch_musa` (`musa`, backward-compatible with `cuda`) |
 | Neural Inference (`batch=1`) | Triton 4-stage fused GNN (`warpSize=32`) | `muBLAS` FP16 TensorCore GEMMs + six 384-thread (`3 × 128`-lane) `mcc -O3` C++ kernels (`168×` faster, `nedo/nn/musa_fused.py`) |
 | Spatial-Hash Collision (`Detector` / `BodyDAT`) | Triton grid + CUB radix sort + 1-row/warp narrowphase | Zero-CUB `MUSAGraph`-capturable 3-pass × 6-bit stable 18-bit radix sort + `8 × 16` sub-warp narrowphase + 8-byte `uint2` 10-bit quantized AABBs (`nedo/collision/musa_hash.py`) |
-| Pair Culling & Cloth Elasticity | NVIDIA Warp (`build_primitive_qbounds` / `elasticity_gradient`) | 128-bit `uint4` (`0.122 mm` conservative 16-bit AABB) 256-thread shared-memory compaction + low-register stretching/bending C++ kernels (`nedo/collision/musa_cull.py`) |
-| Body BVH, DAT Narrowphase & Tet Elasticity | NVIDIA Warp (`cuda`) | [`MooreThreads/warp-musa`](https://github.com/MooreThreads/warp-musa) (`v1.12.0`) with same-stream per-step BVH refit |
+| Physical Energy, Tet Elasticity & Narrowphase CCD | NVIDIA Warp (`physical_energy` / `TetEnergy` / `DAT` / `cross_contact`) | Register-bounded (`__launch_bounds__(256, 2)`) zero-spill MUSA C++ kernels: 128-bit `uint4` (`0.122 mm` 16-bit AABB) shared-memory compaction + fused cloth/body/tet elasticity + hardware `int32` `atomicMin` TOI `DAT` narrowphase (`2.55×` faster) + bipartite `cross_contact` (`nedo/collision/musa_cull.py`) |
+| Body BVH Queries | NVIDIA Warp (`cuda`) | [`MooreThreads/warp-musa`](https://github.com/MooreThreads/warp-musa) (`v1.12.0`) with same-stream per-step BVH refit |
 | Multi-Step Graph Capture | CUDA conditional `WHILE` / `IF` graphs | Hardware conditional `MUSAGraph` (`WHILE` / `IF` nodes) + `retire_musa_graph` lifecycle management (`nedo/solver/graph.py`) |
 | Training Forward / Backward (`TrainingBatch`) | `torch.compile` + `F.embedding_bag` + `index_add` + `nn.Linear` | Bucketed `MUSAGraph` + zero-atomic `int32` symmetric CSR `neighbor_mean` + single-CTA segment feature/norm fusion + 64/128-way Split-K `Linear` `dW` + `segment_reduce` (`nedo/nn/musa_csr.py`) |
 | Training Energy & Optimizers | Unculled Warp trajectory batch + compiled `Muon` / fused `AdamW` | 2-pass AABB-culled `BatchedEnergy` + `MUSAGraph`-captured 3D-batched Newton-Schulz `Muon` & `AdamW` (`~7×` faster, `nedo/train/`) |
@@ -29,8 +29,8 @@
 |---|---|---|---|
 | **Inference GNN (`musa_fused.py`)** | `198.6 ms → 1.18 ms/iter` on 21k-vertex `basketball` (**`168×` speedup**) | Output `max_err = 1.06e-5`; `MUSAGraph` vs. eager `0.0` | PASS |
 | **Spatial Hash (`musa_hash.py`)** | `34.78 ms → 4.41 ms/call` full `GridQuery.run()` on `basketball` (**`7.9×` speedup**) | Radix sort `mismatches = 0`; VT/EE contact set `symdiff = 0` | PASS |
-| **Culling & Elasticity (`musa_cull.py`)** | `Energy.gradient` `1.24 ms/call`, `DAT.project` broadphase `0.53 ms/call` | `DAT.project` `max_pos_err = 0.0 m`; energy `rel_err = 1.94e-7`, grad `2.33e-7` | PASS |
-| **Training Step (`musa_csr.py` + Split-K)** | `221.5 ms → ~33–45 ms/step` on `train.yaml` `batch_size=8` (**`~5×–7×` speedup**) | CSR fwd `1.67e-12` / bwd `1.75e-7`; loss `9.69e-8`; 24 param grads `max_rel = 2.53e-5`; 5-step `Muon+AdamW` `3.54e-6` | PASS |
+| **Energy, Tet & DAT Narrowphase (`musa_cull.py`)** | Zero-spill `DAT.project` (`10.31 → 4.04 ms/call`, **`2.55×`**), `Energy.gradient` (`1.41 ms`, **`1.22×`**), `TetEnergy` (**`1.18×`**), `cross_contact` (**`1.35×`**) | `DAT` `pos_max_err = 5.13e-6 m`; `Energy` `rel_err = 7.26e-7`; `Tet` `rel_err = 4.79e-6` | PASS |
+| **500k Self-Supervised Training (`musa_csr.py` + Split-K)** | `221.5 ms → 34.99 ms/step` all-in over **500,000 steps (`4h51m34s`)** on `train.yaml` `batch_size=8` (**`6.3×`–`7.9×` speedup**) | CSR fwd `1.67e-12` / bwd `1.75e-7`; loss `9.69e-8`; **15/15** examples pass (`bad = 0.0`) on self-trained `weights_500000.pt` | PASS |
 
 ### 2. All 15 Official Examples — Performance & Physical Accuracy
 
@@ -54,7 +54,7 @@
 | `breakdancing` *(Heavy)* | 11,240 | 61.32 | 759.03 | 67.57 | 14.8 | 12.38× | 1.3317 | 1.3714 | 0.0397 | 0 |
 | `kick` *(Heavy, `2026-12-05.pt`)* | 1,452 | 114.87 | 1,045.57 | 724.38 | 1.4 | 9.10× | 1.1001 | 1.1013 | 0.0012 | 0 |
 
-*Notes:* Standard scenes use `checkpoints/2026-12-08.pt` (`adaptive` initialization); `kick` (`JointBody`) uses `checkpoints/2026-12-05.pt` on both GPUs (`|Δp99|` mean across 14/15 rows; `Bad Edges` = edges exceeding `4×` rest length = `0` on all 15 scenes). Compared against pure framework-portable execution on the same MTT S4000, `rumba` accelerates from `5,274.3 → 28.31 ms/step` (**186.3×**) and `sphere` from `3,653.3 → 51.59 ms/step` (**70.8×**).
+*Notes:* Standard scenes use `checkpoints/2026-12-08.pt` (`adaptive` initialization); `kick` (`JointBody`) uses `checkpoints/2026-12-05.pt` on both GPUs (`|Δp99|` mean across 14/15 rows; `Bad Edges` = edges exceeding `4×` rest length = `0` on all 15 scenes). With the latest register-bounded `musa_cull.py` narrowphase & `TetEnergy` fusion, `sphere`, `squishy-ball`, `rumba`, `teapot-random`, and `basketball` accelerate further to `86.53 s`, `175.37 s`, `40.93 s`, `21.82 s`, and `1,350.57 s`, respectively. Self-supervised 500,000-step training on a single MTT S4000 (`4h51m34s`, `weights_500000.pt`) passes all **15/15** examples—including `kick` (`p99 = 1.1055`) and `basketball` (`p99 = 1.0884`)—from a single unified checkpoint with `0` bad edges.
 
 ## Quick Start
 
@@ -92,8 +92,7 @@ python train.py --config train.yaml --output outputs/train --resume outputs/trai
 ## Compatibility & Limitations
 
 - **Full Feature Parity:** Supports 100% of upstream NeDO features—cloth simulation, self-collision (`DAT`), body BVH contact, multi-panel stitches & attachments (`StitchEnergy`), coupled body-cloth CCD (`JointBody` / `BodyDAT`), volumetric Neo-Hookean tetrahedra (`TetEnergy` / `SurfaceDetector`), `prepare_data.py`, `train.py` (`--resume`), `render.py`, and `render_blender.py`, while remaining backward-compatible with NVIDIA CUDA GPUs.
-- **MUSA Warp-128 & Graph Lifecycle Specifics:** Custom kernels in `nedo/nn/` and `nedo/collision/` target `mp_22` 128-lane warps directly. Conditional `MUSAGraph` objects are retained via `retire_musa_graph` until process exit to avoid a MUSA 5.2 driver teardown segfault on conditional graph destruction.
-- **Remaining Warp Narrowphase & Volumetric Kernels:** Volumetric `TetEnergy` (`squishy-ball`) and narrowphase CCD truncation (`_vt_truncate` / `_ee_truncate`) currently execute via `warp-musa` codegen and have headroom for further native MUSA C++ register-bounded fusion.
+- **MUSA Warp-128, Single-Arch JIT & Graph Lifecycle Specifics:** Custom C++ kernels in `nedo/nn/` and `nedo/collision/` target `mp_22` 128-lane warps with `__launch_bounds__(256, 2)` register caps and hardware `int32` `atomicMin` TOI reductions, pinning `TORCH_MUSA_ARCH_LIST` to the active GPU architecture (`NEDO_MUSA_MULTIARCH=1` to build multi-arch binaries). Conditional `MUSAGraph` objects are retained via `retire_musa_graph` until process exit to avoid a MUSA 5.2 driver teardown segfault on conditional graph destruction.
 
 ## Acknowledgements
 

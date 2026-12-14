@@ -243,6 +243,52 @@ class Energy:
         epsilon = config.friction_eps * config.dt
         bulk, slope = _stretching_coefficients(material)
 
+        if self._musa_cull_ext is not None:
+            mass_t, faces_t, dm_t, area_t, hinges_t, bweight_t, edges_t = self._static_tensors
+            in_c = inertial if inertial.is_contiguous() else inertial.contiguous()
+            cur_c = current if current.is_contiguous() else current.contiguous()
+            if body_contact is None:
+                n_shapes = 0
+                bp_c = bd_c = bn_c = cand_c
+            else:
+                bp = body_contact.collision_points
+                bd = body_contact.collision_displacement
+                bn = body_contact.collision_normals
+                bp_c = bp if bp.is_contiguous() else bp.contiguous()
+                bd_c = bd if bd.is_contiguous() else bd.contiguous()
+                bn_c = bn if bn.is_contiguous() else bn.contiguous()
+                n_shapes = bp_c.shape[1]
+            if cloth_pairs is not None and cloth_k != 0.0:
+                vt_ids = cloth_pairs.vertex_ids
+                f_ids = cloth_pairs.face_ids
+                ea_ids = cloth_pairs.edge_a
+                eb_ids = cloth_pairs.edge_b
+                self._ensure_active_buffers(len(vt_ids), len(ea_ids), cand_c.device)
+            else:
+                vt_ids = f_ids = ea_ids = eb_ids = self._empty_counts_i32
+            has_pc = isinstance(pair_counts, torch.Tensor)
+            pc_t = pair_counts if has_pc else self._empty_counts_i32
+            sp = int(torch.musa.current_stream(cand_c.device).musa_stream)
+            self._musa_cull_ext.musa_physical_gradient(
+                cand_c, in_c, cur_c, mass_t,
+                float(config.dt), float(config.gravity),
+                bp_c, bd_c, bn_c, int(n_shapes),
+                float(config.body_contact_radius), float(body_k), float(material.friction), float(epsilon),
+                bool(self.has_cloth_elasticity),
+                faces_t, dm_t, area_t, hinges_t, bweight_t,
+                float(material.tri_ke), float(bulk), float(slope),
+                edges_t,
+                float(config.cloth_contact_radius), float(cloth_k), float(cloth_friction),
+                float(self.solver_config.edge_eps),
+                self._face_qbounds, self._edge_qbounds,
+                vt_ids, f_ids, ea_ids, eb_ids,
+                pc_t, has_pc,
+                self._active_vt, self._active_ee, self._active_counts,
+                int(self.narrow_launch_size),
+                gradient, sp,
+            )
+            return gradient
+
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
             self.launcher.launch(
                 vertex_gradient,
@@ -353,85 +399,52 @@ class Energy:
         cloth_friction = material.friction if material.cloth_friction is None else material.cloth_friction
 
         cand_c = candidate if candidate.is_contiguous() else candidate.contiguous()
-        mass, faces, dm, area, hinges, bending_weight, edges = self.static
-        x = (cand_c, wp.vec3)
-        inertia = (inertial, wp.vec3)
-        previous = (current, wp.vec3)
-        grad_arg = (grad_out, wp.vec3)
-        val_arg = from_torch(values_row)
-        if body_contact is None:
-            body = [self._empty_planes, self._empty_planes, self._empty_planes]
-        else:
-            body = [
-                (body_contact.collision_points, wp.vec3),
-                (body_contact.collision_displacement, wp.vec3),
-                (body_contact.collision_normals, wp.vec3),
-            ]
         epsilon = config.friction_eps * config.dt
         bulk, slope = _stretching_coefficients(material)
         sp = int(torch.musa.current_stream(cand_c.device).musa_stream)
 
-        with wp.ScopedStream(warp_stream(cand_c.device), sync_enter=False, sync_exit=False):
-            self.launcher.launch(
-                vertex_total_energy_grad,
-                len(cand_c),
-                inputs=[
-                    x, inertia, previous, mass, config.dt, config.gravity,
-                    *body, config.body_contact_radius, body_k, material.friction, epsilon,
-                    grad_arg, val_arg,
-                ],
-            )
-            elastic_count = max(len(model.faces), len(model.bending_indices)) if self.has_cloth_elasticity else 0
-            if elastic_count:
-                _, faces_t, dm_t, area_t, hinges_t, bweight_t, _ = self._static_tensors
-                self._musa_cull_ext.musa_elasticity_total_and_grad(
-                    cand_c,
-                    faces_t, dm_t, area_t, hinges_t, bweight_t,
-                    float(material.tri_ke), float(bulk), float(slope),
-                    grad_out, values_row, sp,
-                )
-            if cloth_pairs is not None and cloth_k != 0.0:
-                vt_cap = len(cloth_pairs.vertex_ids)
-                ee_cap = len(cloth_pairs.edge_a)
-                self._ensure_active_buffers(vt_cap, ee_cap, cand_c.device)
-                if vt_cap or ee_cap:
-                    _, faces_t, _, _, _, _, edges_t = self._static_tensors
-                    has_pc = isinstance(pair_counts, torch.Tensor)
-                    pc_t = pair_counts if has_pc else self._empty_counts_i32
-                    self._musa_cull_ext.musa_energy_build_and_cull(
-                        cand_c,
-                        faces_t, edges_t, float(config.cloth_contact_radius),
-                        self._face_qbounds, self._edge_qbounds,
-                        cloth_pairs.vertex_ids, cloth_pairs.face_ids,
-                        cloth_pairs.edge_a, cloth_pairs.edge_b,
-                        pc_t, has_pc,
-                        self._active_vt, self._active_ee, self._active_counts, sp,
-                    )
-                if vt_cap:
-                    n_stride = min(vt_cap, self.narrow_launch_size)
-                    self.launcher.launch(
-                        cloth_vt_total_energy_grad,
-                        n_stride,
-                        inputs=[
-                            x, previous, faces,
-                            cloth_pairs.vertex_ids, cloth_pairs.face_ids,
-                            config.cloth_contact_radius, cloth_k, cloth_friction, epsilon,
-                            self._active_vt_wp, self._active_counts_wp, n_stride, grad_arg, val_arg,
-                        ],
-                    )
-                if ee_cap:
-                    n_stride = min(ee_cap, self.narrow_launch_size)
-                    self.launcher.launch(
-                        cloth_ee_total_energy_grad,
-                        n_stride,
-                        inputs=[
-                            x, previous, edges,
-                            cloth_pairs.edge_a, cloth_pairs.edge_b,
-                            config.cloth_contact_radius, cloth_k, cloth_friction, epsilon,
-                            self.solver_config.edge_eps, self._active_ee_wp, self._active_counts_wp,
-                            n_stride, grad_arg, val_arg,
-                        ],
-                    )
+        mass_t, faces_t, dm_t, area_t, hinges_t, bweight_t, edges_t = self._static_tensors
+        in_c = inertial if inertial.is_contiguous() else inertial.contiguous()
+        cur_c = current if current.is_contiguous() else current.contiguous()
+        if body_contact is None:
+            n_shapes = 0
+            bp_c = bd_c = bn_c = cand_c
+        else:
+            bp = body_contact.collision_points
+            bd = body_contact.collision_displacement
+            bn = body_contact.collision_normals
+            bp_c = bp if bp.is_contiguous() else bp.contiguous()
+            bd_c = bd if bd.is_contiguous() else bd.contiguous()
+            bn_c = bn if bn.is_contiguous() else bn.contiguous()
+            n_shapes = bp_c.shape[1]
+        if cloth_pairs is not None and cloth_k != 0.0:
+            vt_ids = cloth_pairs.vertex_ids
+            f_ids = cloth_pairs.face_ids
+            ea_ids = cloth_pairs.edge_a
+            eb_ids = cloth_pairs.edge_b
+            self._ensure_active_buffers(len(vt_ids), len(ea_ids), cand_c.device)
+        else:
+            vt_ids = f_ids = ea_ids = eb_ids = self._empty_counts_i32
+        has_pc = isinstance(pair_counts, torch.Tensor)
+        pc_t = pair_counts if has_pc else self._empty_counts_i32
+        self._musa_cull_ext.musa_physical_total_and_grad(
+            cand_c, in_c, cur_c, mass_t,
+            float(config.dt), float(config.gravity),
+            bp_c, bd_c, bn_c, int(n_shapes),
+            float(config.body_contact_radius), float(body_k), float(material.friction), float(epsilon),
+            bool(self.has_cloth_elasticity),
+            faces_t, dm_t, area_t, hinges_t, bweight_t,
+            float(material.tri_ke), float(bulk), float(slope),
+            edges_t,
+            float(config.cloth_contact_radius), float(cloth_k), float(cloth_friction),
+            float(self.solver_config.edge_eps),
+            self._face_qbounds, self._edge_qbounds,
+            vt_ids, f_ids, ea_ids, eb_ids,
+            pc_t, has_pc,
+            self._active_vt, self._active_ee, self._active_counts,
+            int(self.narrow_launch_size),
+            grad_out, values_row, sp,
+        )
 
     @torch.no_grad()
     def total_and_gradient(self, candidate, inertial, current, body_contact=None,
