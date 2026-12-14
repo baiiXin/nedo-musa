@@ -1,0 +1,15 @@
+name: nedo-musa
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+      - numpy>=1.26
+      - scipy>=1.11
+      - PyYAML>=6.0
+      - smplx==0.1.28
+      - trimesh>=5.1
+      # Install Moore Threads MUSA 5.2 stack on MTT S4000 / S5000:
+      #   torch + torch_musa (>= 2.5, tested with torch_musa 2.11.0 + MUSA Toolkit 5.2.0)
+      #   warp-musa (https://github.com/MooreThreads/warp-musa, v1.12.0+)

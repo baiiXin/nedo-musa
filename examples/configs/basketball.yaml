@@ -1,0 +1,10 @@
+base_config: ../../config.yaml
+sequence: ../../../nedo-examples/basketball
+material:
+  cloth_friction: 0.6
+solver:
+  iterations: 20
+attachment_stiffness: 1000.0
+save_stride: 10
+check_stride: 60
+exclude_hand_contact: true
