@@ -1,238 +1,115 @@
-# Neural Deformable Optimizer (MUSA)
+# NeDO-MUSA
 
-**简体中文** | [English](README_EN.md)
+**NeDO-MUSA** is a native **Moore Threads MUSA** implementation of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo) for MTT S4000 / S5000 GPUs. It replaces CUDA/Triton-specific bottlenecks with `muBLAS` FP16 TensorCore GEMMs, custom `mcc -O3` 128-lane warp C++ extensions, and hardware conditional `MUSAGraph` execution while preserving full CLI, YAML configuration, and `.pt` checkpoint drop-in compatibility—completing all 15 official examples within **7.58×** of an NVIDIA RTX 4090 (**7.17×** across the 14 standard scenes, up to **186×** faster than framework-only portable execution on the same MTT S4000) with zero bad edges, and accelerating self-supervised training to **~33–45 ms/step** (~4.5–5.5 hours for 500,000 steps).
 
-Jingyu Zhou\*, Chenyang Zhou\*, Junjie Cao†, Miles Macklin, Anka He Chen†
-
-\* 共同一作 † 通讯作者
-
-[项目主页](https://zhoujingyu.com/nedo/) | [论文](https://zhoujingyu.com/nedo.pdf) | [官方仓库 (CUDA)](https://github.com/zhojyu/nedo) | [视频 (YouTube)](https://www.youtube.com/watch?v=L8yE6wU7ZVw) | [视频 (BiliBili)](https://www.bilibili.com/video/BV1CiCwzBE62)
+[Official NeDO Repo](https://github.com/zhojyu/nedo) | [Project Page](https://zhoujingyu.com/nedo/) | [Paper](https://zhoujingyu.com/nedo.pdf) | [Video (YouTube)](https://www.youtube.com/watch?v=L8yE6wU7ZVw) | [Video (BiliBili)](https://www.bilibili.com/video/BV1CiCwzBE62)
 
 ![teaser of neural deformable optimizer](./assets/teaser.jpg)
 
-本仓库提供 **Neural Deformable Optimizer (NeDO)** 面向摩尔线程（Moore Threads）**MUSA** 架构显卡（如 MTT S4000 / S5000）的原生高性能移植与优化实现，在与官方仓库 [`zhojyu/nedo`](https://github.com/zhojyu/nedo) 保持完全一致的场景配置、求解器参数与仿真质量的前提下，充分发挥 MUSA 原生算子、TensorCore 与条件图执行性能。
+## What's Changed
 
-## MUSA 架构适配与核心优化
+| Component | Original ([zhojyu/nedo](https://github.com/zhojyu/nedo)) | Ours (NeDO-MUSA `main`) |
+|---|---|---|
+| Deep Learning Runtime | PyTorch 2.x (`cuda`) + `torch.compile` | PyTorch + `torch_musa` (`musa`, backward-compatible with `cuda`) |
+| Neural Inference (`batch=1`) | Triton 4-stage fused GNN (`warpSize=32`) | `muBLAS` FP16 TensorCore GEMMs + six 384-thread (`3 × 128`-lane) `mcc -O3` C++ kernels (`168×` faster, `nedo/nn/musa_fused.py`) |
+| Spatial-Hash Collision (`Detector` / `BodyDAT`) | Triton grid + CUB radix sort + 1-row/warp narrowphase | Zero-CUB `MUSAGraph`-capturable 3-pass × 6-bit stable 18-bit radix sort + `8 × 16` sub-warp narrowphase + 8-byte `uint2` 10-bit quantized AABBs (`nedo/collision/musa_hash.py`) |
+| Pair Culling & Cloth Elasticity | NVIDIA Warp (`build_primitive_qbounds` / `elasticity_gradient`) | 128-bit `uint4` (`0.122 mm` conservative 16-bit AABB) 256-thread shared-memory compaction + low-register stretching/bending C++ kernels (`nedo/collision/musa_cull.py`) |
+| Body BVH, DAT Narrowphase & Tet Elasticity | NVIDIA Warp (`cuda`) | [`MooreThreads/warp-musa`](https://github.com/MooreThreads/warp-musa) (`v1.12.0`) with same-stream per-step BVH refit |
+| Multi-Step Graph Capture | CUDA conditional `WHILE` / `IF` graphs | Hardware conditional `MUSAGraph` (`WHILE` / `IF` nodes) + `retire_musa_graph` lifecycle management (`nedo/solver/graph.py`) |
+| Training Forward / Backward (`TrainingBatch`) | `torch.compile` + `F.embedding_bag` + `index_add` + `nn.Linear` | Bucketed `MUSAGraph` + zero-atomic `int32` symmetric CSR `neighbor_mean` + single-CTA segment feature/norm fusion + 64/128-way Split-K `Linear` `dW` + `segment_reduce` (`nedo/nn/musa_csr.py`) |
+| Training Energy & Optimizers | Unculled Warp trajectory batch + compiled `Muon` / fused `AdamW` | 2-pass AABB-culled `BatchedEnergy` + `MUSAGraph`-captured 3D-batched Newton-Schulz `Muon` & `AdamW` (`~7×` faster, `nedo/train/`) |
 
-针对摩尔线程 MTT S4000（`mp_22` 架构，硬件线程束宽度 `warpSize = 128`）的硬件特征，本仓库在 `torch_musa` + [`MooreThreads/warp-musa`](https://github.com/MooreThreads/warp-musa) 基础上实现了以下原生优化：
+## Benchmarks
 
-- **`muBLAS` FP16 TensorCore + 原生 C++ 融合图网络优化器**（`nedo/nn/musa_fused.py`）：以 `muBLAS` FP16 矩阵乘配合 6 个 384 线程（`3 × 128`-lane 硬件束）`mcc -O3` C++ 融合核与确定性两级 FP32 邻域均值归约替代高寄存器溢出的 Triton 图网络核，单次 GNN 迭代在 2.1 万顶点规模下从 `198.6 ms` 降至 **`1.18 ms`（提速 `168×`）**。
-- **128-lane 子线程束空间哈希碰撞检测**（`nedo/collision/musa_hash.py`）：宽相采用零 CUB 依赖的三趟 6-bit 稳定 18-bit 基数排序（100% 保持网格内 Morton 空间局部性且支持 `MUSAGraph` 全图捕获），窄相采用单硬件束 `8 行 × 16 连续通道` 无屏障并行与驻留 L2 的 8 字节 `uint2` 10-bit 保守量化包围盒预筛，`basketball` 单次完整空间哈希查询耗时仅 **`4.41 ms`**。
-- **16-bit 保守量化包围盒共享内存归约剔除与低寄存器弹性梯度**（`nedo/collision/musa_cull.py`）：以 128-bit `uint4` 向量化加载的 `0.122 mm` 保守量化包围盒配合 256 线程块共享内存原子归约压缩活跃接触对，并以低寄存器原生 C++ 核计算布料拉伸与铰链弯曲梯度，与 Warp 原版数值逐位一致（`dat_pos_err = 0.0`）。
-- **硬件条件图驻留求解与全图捕获高速训练**（`nedo/solver/graph.py`、`nedo/nn/musa_csr.py`、`nedo/train/`）：完整适配 MUSA 硬件条件图（`WHILE` / `IF` 节点）多步驻留推理；针对训练路径实现零原子对称 CSR 邻域均值前反向核、单线程块分段特征/梯度归一化融合核、64/128 路 Split-K 线性层权重梯度、两趟量化包围盒裁剪 `BatchedEnergy` 以及 `MUSAGraph` 全图捕获 3D 批处理 `Muon` + `AdamW` 优化器，官方 `train.yaml`（`batch_size=8`）单卡稳态达 **`~32–47 ms/step`**（500,000 步完整训练仅需 **`~4.5–5.5 小时`**），同时在 CUDA 设备上保持完整向后兼容。
+**Testbed (Ours):** Single Moore Threads MTT S4000 (48 GB, `mp_22`, `warpSize = 128`, Driver & MUSA Toolkit `5.2.0`, Python `3.10`, `torch 2.11.0` + `torch_musa 2.11.0`, `warp-musa 1.12.0`). **Reference Baseline (Original):** Single NVIDIA GeForce RTX 4090 (24 GB, `zhojyu/nedo` `main@8124a20`). All inference timings report pure simulation time (`result.json["seconds"]`).
 
-## 环境安装
+### 1. Core Submodule Exact Parity & Kernel Speedups on MTT S4000
 
-实测硬件与软件环境：
-- **GPU**：Moore Threads MTT S4000 (48 GB)，Driver / MUSA Toolkit `5.2.0`
-- **基础框架**：Python `3.10+`、`torch 2.11.0` + `torch_musa 2.11.0`、`triton 3.2.0` (MUSA)
-- **Warp 后端**：[`MooreThreads/warp-musa`](https://github.com/MooreThreads/warp-musa) (`v1.12.0`)
+| Submodule | MUSA Optimization vs. Baseline on MTT S4000 | Error vs. Reference Golden | Status |
+|---|---|---|---|
+| **Inference GNN (`musa_fused.py`)** | `198.6 ms → 1.18 ms/iter` on 21k-vertex `basketball` (**`168×` speedup**) | Output `max_err = 1.06e-5`; `MUSAGraph` vs. eager `0.0` | PASS |
+| **Spatial Hash (`musa_hash.py`)** | `34.78 ms → 4.41 ms/call` full `GridQuery.run()` on `basketball` (**`7.9×` speedup**) | Radix sort `mismatches = 0`; VT/EE contact set `symdiff = 0` | PASS |
+| **Culling & Elasticity (`musa_cull.py`)** | `Energy.gradient` `1.24 ms/call`, `DAT.project` broadphase `0.53 ms/call` | `DAT.project` `max_pos_err = 0.0 m`; energy `rel_err = 1.94e-7`, grad `2.33e-7` | PASS |
+| **Training Step (`musa_csr.py` + Split-K)** | `221.5 ms → ~33–45 ms/step` on `train.yaml` `batch_size=8` (**`~5×–7×` speedup**) | CSR fwd `1.67e-12` / bwd `1.75e-7`; loss `9.69e-8`; 24 param grads `max_rel = 2.53e-5`; 5-step `Muon+AdamW` `3.54e-6` | PASS |
 
-1. 在已安装 MUSA Toolkit、`torch_musa` 与 `warp-musa` 的环境中安装其余 Python 依赖：
+### 2. All 15 Official Examples — Performance & Physical Accuracy
+
+| Suite / Example | Steps | RTX 4090 Sim (s) | MTT S4000 Sim (s) | MTT S4000 Steady (ms/step) | MTT S4000 Steps/s | Ratio vs. RTX 4090 | Official `edge_p99` | Ours `edge_p99` | `\|Δp99\|` | Bad Edges |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **14-Case Subtotal (excl. `kick`)** | **61,853** | **428.99** | **3,076.40** | **—** | **20.1** | **7.17×** | **—** | **—** | **0.0133** | **0** |
+| **All-15 Total** | **63,305** | **543.86** | **4,121.97** | **—** | **15.4** | **7.58×** | **—** | **—** | **0.0125** | **0** |
+| `two-layers` | 4,040 | 11.71 | 115.90 | 28.69 | 34.9 | 9.90× | 1.2417 | 1.1415 | 0.1002 | 0 |
+| `jump` | 2,890 | 16.52 | 46.87 | 16.17 | 61.7 | 2.84× | 1.1262 | 1.1173 | 0.0089 | 0 |
+| `ballet` | 3,870 | 20.38 | 129.97 | 33.63 | 29.8 | 6.38× | 1.1403 | 1.1320 | 0.0083 | 0 |
+| `sphere` | 1,800 | 10.65 | 92.12 | 51.59 | 19.5 | 8.65× | 1.0635 | 1.0629 | 0.0006 | 0 |
+| `twist` | 10,801 | 21.36 | 146.94 | 13.58 | 73.5 | 6.88× | 1.7902 | 1.7788 | 0.0114 | 0 |
+| `franka` | 10,140 | 19.82 | 173.52 | 17.09 | 58.4 | 8.75× | 1.0397 | 1.0280 | 0.0117 | 0 |
+| `rumba` | 1,452 | 5.55 | 41.37 | 28.31 | 35.1 | 7.45× | 1.1422 | 1.1393 | 0.0029 | 0 |
+| `squishy-ball` | 1,200 | 13.76 | 181.42 | 152.02 | 6.6 | 13.18× | 1.1026 | 1.1028 | 0.0002 | 0 |
+| `teapot-random` | 1,200 | 2.62 | 22.29 | 18.35 | 53.8 | 8.51× | 1.0001 | 1.0000 | 0.0001 | 0 |
+| `teapot-flat` | 480 | 5.23 | 2.01 | 3.75 | 238.8 | **0.38×** | 1.0000 | 1.0000 | 0.0000 | 0 |
+| `beam-mass-ratio` | 240 | 1.13 | 2.23 | 8.96 | 107.6 | 1.97× | 1.0222 | 1.0222 | 0.0000 | 0 |
+| `beam-stiffness-ratio` | 240 | 0.79 | 2.21 | 8.88 | 108.6 | 2.80× | 1.8841 | 1.8816 | 0.0025 | 0 |
+| `basketball` *(Heavy)* | 12,260 | 238.13 | 1,360.54 | 111.12 | 9.0 | 5.71× | 1.1273 | 1.1266 | 0.0007 | 0 |
+| `breakdancing` *(Heavy)* | 11,240 | 61.32 | 759.03 | 67.57 | 14.8 | 12.38× | 1.3317 | 1.3714 | 0.0397 | 0 |
+| `kick` *(Heavy, `2026-12-05.pt`)* | 1,452 | 114.87 | 1,045.57 | 724.38 | 1.4 | 9.10× | 1.1001 | 1.1013 | 0.0012 | 0 |
+
+*Notes:* Standard scenes use `checkpoints/2026-12-08.pt` (`adaptive` initialization); `kick` (`JointBody`) uses `checkpoints/2026-12-05.pt` on both GPUs (`|Δp99|` mean across 14/15 rows; `Bad Edges` = edges exceeding `4×` rest length = `0` on all 15 scenes). Compared against pure framework-portable execution on the same MTT S4000, `rumba` accelerates from `5,274.3 → 28.31 ms/step` (**186.3×**) and `sphere` from `3,653.3 → 51.59 ms/step` (**70.8×**).
+
+## Quick Start
+
+### Installation
+
+Requires Linux with a Moore Threads GPU, MUSA Toolkit (`>= 5.2`), `torch_musa`, and [`MooreThreads/warp-musa`](https://github.com/MooreThreads/warp-musa):
 
 ```bash
+git clone https://github.com/baiiXin/nedo-musa.git
+cd nedo-musa
 python -m pip install numpy scipy PyYAML trimesh smplx
+python -m pip install pyvista imageio-ffmpeg  # optional, for preview video rendering
 ```
 
-2. （可选）安装快速预览视频渲染依赖：
+On first launch, the MUSA C++ extensions (`musa_fused.py`, `musa_csr.py`, `musa_hash.py`, `musa_cull.py`) compile automatically via `mcc -O3` and cache by SHA-256 digest under `~/.cache/nedo_musa_ext/`.
+
+### Run Examples & Training
+
+Download [nedo-examples.zip](https://www.dropbox.com/scl/fo/j3puihucujjhusfx2c032/AGu0QpQhrjpCZPbdRH5TAwk?rlkey=v2drpf47bvf4g9t86a9f67jxh&st=k2y2y1oq&dl=0) and unpack `nedo-examples/` next to `nedo-musa/`:
 
 ```bash
-python -m pip install pyvista imageio-ffmpeg
-```
-
-首次运行推理或训练时，`nedo/nn/musa_fused.py`、`nedo/nn/musa_csr.py`、`nedo/collision/musa_hash.py` 与 `nedo/collision/musa_cull.py` 会通过 `mcc -O3` 自动即时编译并按 SHA-256 缓存至 `~/.cache/nedo_musa_ext/`。
-
-## 推理运行
-
-### 预训练权重
-
-仓库内置官方预训练权重 `checkpoints/2026-12-05.pt` 与 `checkpoints/2026-12-08.pt`（自监督训练 500,000 步）。推荐常规场景使用 `checkpoints/2026-12-08.pt`（适配默认 `adaptive` 初始化），`kick`（`JointBody` 耦合运动）使用 `checkpoints/2026-12-05.pt`。
-
-### 官方算例
-
-下载 [nedo-examples.zip](https://www.dropbox.com/scl/fo/j3puihucujjhusfx2c032/AGu0QpQhrjpCZPbdRH5TAwk?rlkey=v2drpf47bvf4g9t86a9f67jxh&st=k2y2y1oq&dl=0) 并解压至仓库同级目录：
-
-```text
-path/to/workspace/
-├── nedo-musa/
-└── nedo-examples/
-```
-
-运行全部 15 个官方算例：
-
-```bash
-# 双层服装爬楼梯
-python infer.py --config examples/configs/two-layers.yaml --weights checkpoints/2026-12-08.pt --output outputs/two-layers
-python render.py outputs/two-layers
-
-# 三层服装打篮球
+# Single example + preview video (use checkpoints/2026-12-05.pt for kick.yaml)
 python infer.py --config examples/configs/basketball.yaml --weights checkpoints/2026-12-08.pt --output outputs/basketball
 python render.py outputs/basketball
 
-# 三层服装街舞
-python infer.py --config examples/configs/breakdancing.yaml --weights checkpoints/2026-12-08.pt --output outputs/breakdancing
-python render.py outputs/breakdancing
+# Export rollout to an animated Blender scene
+blender -b -P render_blender.py -- outputs/basketball
 
-# 无袖连衣裙跳跃
-python infer.py --config examples/configs/jump.yaml --weights checkpoints/2026-12-08.pt --output outputs/jump
-python render.py outputs/jump
-
-# 双层服装芭蕾
-python infer.py --config examples/configs/ballet.yaml --weights checkpoints/2026-12-08.pt --output outputs/ballet
-python render.py outputs/ballet
-
-# 五层布料落于旋转球面
-python infer.py --config examples/configs/sphere.yaml --weights checkpoints/2026-12-08.pt --output outputs/sphere
-python render.py outputs/sphere
-
-# 布料旋转扭绞
-python infer.py --config examples/configs/twist.yaml --weights checkpoints/2026-12-08.pt --output outputs/twist
-python render.py outputs/twist
-
-# Franka 机械臂叠 T 恤
-python infer.py --config examples/configs/franka.yaml --weights checkpoints/2026-12-08.pt --output outputs/franka
-python render.py outputs/franka
-
-# 多裁片缝合礼服伦巴舞（未见缝合能量泛化）
-python infer.py --config examples/configs/rumba.yaml --weights checkpoints/2026-12-08.pt --output outputs/rumba
-python render.py outputs/rumba
-
-# 多层多裁片缝合礼服高抬腿（未见缝合能量泛化）
-python infer.py --config examples/configs/kick.yaml --weights checkpoints/2026-12-05.pt --output outputs/kick
-python render.py outputs/kick
-
-# 软球跌落回弹（未见四面体体积弹性泛化）
-python infer.py --config examples/configs/squishy-ball.yaml --weights checkpoints/2026-12-08.pt --output outputs/squishy-ball
-python render.py outputs/squishy-ball
-
-# 随机顶点恢复四面体茶壶（未见体积弹性泛化）
-python infer.py --config examples/configs/teapot-random.yaml --weights checkpoints/2026-12-08.pt --output outputs/teapot-random
-python render.py outputs/teapot-random
-
-# 压平平面恢复四面体茶壶（未见体积弹性泛化）
-python infer.py --config examples/configs/teapot-flat.yaml --weights checkpoints/2026-12-08.pt --output outputs/teapot-flat
-python render.py outputs/teapot-flat
-
-# 100:1 质量比悬垂四面体梁（未见体积弹性泛化）
-python infer.py --config examples/configs/beam-mass-ratio.yaml --weights checkpoints/2026-12-08.pt --output outputs/beam-mass-ratio
-python render.py outputs/beam-mass-ratio
-
-# 100:1 刚度比悬臂四面体梁（未见体积弹性泛化）
-python infer.py --config examples/configs/beam-stiffness-ratio.yaml --weights checkpoints/2026-12-08.pt --output outputs/beam-stiffness-ratio
-python render.py outputs/beam-stiffness-ratio
-```
-
-### Blender 场景导出
-
-除 `render.py` 快速预览外，可使用 [`render_blender.py`](render_blender.py) 将仿真结果导出为带动画缓存的 Blender 场景：
-
-```bash
-blender -b -P render_blender.py -- outputs/breakdancing
-```
-
-### MTT S4000 全量 15 算例实测基准
-
-以下为单卡 **Moore Threads MTT S4000 (48 GB)** 在 100% 原版 YAML 场景配置与求解器参数下的全长实测数据（对比单卡 NVIDIA RTX 4090 上最新官方 [`zhojyu/nedo@8124a20`](https://github.com/zhojyu/nedo) 实测基准）：
-
-| 算例 | 步数 | MTT S4000 耗时 (s) | MTT S4000 稳态 (ms/step) | 官方 RTX 4090 `main@8124a20` (s) | 相对官方耗时比 | MTT S4000 终帧 `edge_p99` | 官方终帧 `edge_p99` | 终帧坏边率 |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `beam-mass-ratio` | 240 | 2.23 | 8.96 | 1.13 | 1.97× | 1.0222 | 1.0222 | 0.000000 |
-| `beam-stiffness-ratio` | 240 | 2.21 | 8.88 | 0.79 | 2.80× | 1.8816 | 1.8841 | 0.000000 |
-| `teapot-flat` | 480 | 2.01 | 3.75 | 5.23 | 0.38× | 1.0000 | 1.0000 | 0.000000 |
-| `teapot-random` | 1,200 | 22.29 | 18.35 | 2.62 | 8.51× | 1.0000 | 1.0001 | 0.000000 |
-| `squishy-ball` | 1,200 | 181.42 | 152.02 | 13.76 | 13.18× | 1.1028 | 1.1026 | 0.000000 |
-| `twist` | 10,801 | 146.94 | 13.58 | 21.36 | 6.88× | 1.7788 | 1.7902 | 0.000000 |
-| `sphere` | 1,800 | 92.12 | 51.59 | 10.65 | 8.65× | 1.0629 | 1.0635 | 0.000000 |
-| `two-layers` | 4,040 | 115.90 | 28.69 | 11.71 | 9.90× | 1.1415 | 1.2417 | 0.000000 |
-| `basketball` | 12,260 | 1,360.54 | 111.12 | 238.13 | 5.71× | 1.1266 | 1.1273 | 0.000000 |
-| `breakdancing` | 11,240 | 759.03 | 67.57 | 61.32 | 12.38× | 1.3714 | 1.3317 | 0.000000 |
-| `jump` | 2,890 | 46.87 | 16.17 | 16.52 | 2.84× | 1.1173 | 1.1262 | 0.000000 |
-| `ballet` | 3,870 | 129.97 | 33.63 | 20.38 | 6.38× | 1.1320 | 1.1403 | 0.000000 |
-| `franka` | 10,140 | 173.52 | 17.09 | 19.82 | 8.75× | 1.0280 | 1.0397 | 0.000000 |
-| `rumba` | 1,452 | 41.37 | 28.31 | 5.55 | 7.45× | 1.1393 | 1.1422 | 0.000000 |
-| `kick` (`2026-12-05.pt`) | 1,452 | 1,045.57 | 724.38 | 114.87 | 9.10× | 1.1013 | 1.1001 | 0.000000 |
-| **14 算例合计（除 `kick`）** | **61,853** | **3,076.40** | — | **428.99** | **7.17×** | — | — | **0.000000** |
-| **全部 15 算例合计** | **63,305** | **4,121.97** | — | **543.86** | **7.58×** | — | — | **0.000000** |
-
-## 自监督训练
-
-### 数据准备
-
-训练使用来自 [HOOD](https://github.com/dolorousrtur/hood) 与 [ContourCraft](https://github.com/dolorousrtur/ContourCraft) 的 15 件服装网格、[VTO-Dataset](https://github.com/isantesteban/vto-dataset) 的 56 段人体运动序列以及 [SMPL](https://smpl.is.tue.mpg.de) 人体模型：
-
-1. 下载 [hood_data.zip](https://drive.google.com/file/d/1RdA4L6Fy50VsKZ8k7ySp5ps5YtWoHSgs/view?usp=sharing) 与 [ccraft_data.zip](https://drive.google.com/file/d/1NfxAeaC2va8TWMjiO_gbAcVPnZ8BYFPD/view?usp=sharing)。
-2. 从 [SMPL](https://smpl.is.tue.mpg.de) 下载 `SMPL_python_v.1.1.0.zip`。
-3. 克隆 `vto-dataset`：
-
-   ```bash
-   git clone https://github.com/isantesteban/vto-dataset.git
-   ```
-
-解压并放置于仓库同级 `datasets/` 目录：
-
-```text
-path/to/workspace/
-├── nedo-musa/
-└── datasets/
-    ├── SMPL_python_v.1.1.0/
-    ├── hood_data/
-    ├── ccraft_data/
-    └── vto-dataset/
-```
-
-预处理并生成训练缓存：
-
-```bash
+# Self-supervised training (place unpacked datasets/ next to nedo-musa/, see upstream NeDO data layout)
 python prepare_data.py --config train.yaml
-```
-
-### 启动训练
-
-训练流程自动启用 `TrainingBatch` 前向/反向 `MUSAGraph` 静态分桶图捕获、零原子 CSR 图聚合、Split-K 线性层反向与 `MUSAGraph` 版 3D 批处理 `Muon` + `AdamW` 优化器（单卡 MTT S4000 在官方 `train.yaml` `batch_size=8`、15 件服装平均 `~4.15 万` 顶点/步配置下，前期高频重置阶段约 **`47 ms/step`**，长序列稳态阶段约 **`32 ms/step`**，完整 500,000 步训练约 **`4.5–5.5 小时`**）：
-
-```bash
 python train.py --config train.yaml --output outputs/train
-
-# 断点续训
 python train.py --config train.yaml --output outputs/train --resume outputs/train/checkpoint.pt
 ```
 
-## 仓库目录结构
+## Compatibility & Limitations
 
-```text
-nedo-musa/
-├── checkpoints/        # 官方预训练权重
-├── examples/           # 15 个官方算例配置与程序化场景构造
-├── nedo/               # 核心求解器与网络实现
-│   ├── collision/      # MUSA 子束空间哈希 (musa_hash.py)、量化包围盒剔除 (musa_cull.py)、人体 BVH 与 DAT
-│   ├── energy/         # 布料/四面体弹性势能、接触摩擦与缝合约束
-│   ├── nn/             # 图网络、推理融合核 (musa_fused.py) 与训练零原子 CSR/特征融合核 (musa_csr.py)
-│   ├── solver/         # 求解器与硬件条件图 (MUSAGraph / CUDAGraph)
-│   └── train/          # 自监督训练循环、图捕获批处理、数据集与 SMPL 工具
-├── config.yaml         # 默认物理与求解器配置
-├── train.yaml          # 训练超参数配置
-├── prepare_data.py     # 训练数据预处理入口
-├── train.py            # 自监督训练入口
-├── infer.py            # 场景推理入口
-├── render.py           # 快速预览视频渲染脚本
-└── render_blender.py   # Blender 动画场景导出脚本
-```
+- **Full Feature Parity:** Supports 100% of upstream NeDO features—cloth simulation, self-collision (`DAT`), body BVH contact, multi-panel stitches & attachments (`StitchEnergy`), coupled body-cloth CCD (`JointBody` / `BodyDAT`), volumetric Neo-Hookean tetrahedra (`TetEnergy` / `SurfaceDetector`), `prepare_data.py`, `train.py` (`--resume`), `render.py`, and `render_blender.py`, while remaining backward-compatible with NVIDIA CUDA GPUs.
+- **MUSA Warp-128 & Graph Lifecycle Specifics:** Custom kernels in `nedo/nn/` and `nedo/collision/` target `mp_22` 128-lane warps directly. Conditional `MUSAGraph` objects are retained via `retire_musa_graph` until process exit to avoid a MUSA 5.2 driver teardown segfault on conditional graph destruction.
+- **Remaining Warp Narrowphase & Volumetric Kernels:** Volumetric `TetEnergy` (`squishy-ball`) and narrowphase CCD truncation (`_vt_truncate` / `_ee_truncate`) currently execute via `warp-musa` codegen and have headroom for further native MUSA C++ register-bounded fusion.
 
-## 引用
+## Acknowledgements
+
+- Original paper and implementation: **Neural Deformable Optimizer** ([zhojyu/nedo](https://github.com/zhojyu/nedo)) by Jingyu Zhou\*, Chenyang Zhou\*, Junjie Cao†, Miles Macklin, and Anka He Chen† ([Paper](https://zhoujingyu.com/nedo.pdf)).
+- Divide and Truncate (DAT) in `nedo/collision/` is adapted from [Newton](https://github.com/newton-physics/newton); MUSA Warp support is provided by [`MooreThreads/warp-musa`](https://github.com/MooreThreads/warp-musa) and [`MooreThreads/mujoco_warp_musa`](https://github.com/MooreThreads/mujoco_warp_musa).
+- Scene assets and training datasets originate from [Gaia](https://github.com/AnkaChan/Gaia), [D-LAYERS](https://github.com/ftbabi/D-LAYERS_ICCV2023), [Codim-IPC](https://github.com/ipc-sim/Codim-IPC), [Newton](https://github.com/newton-physics/newton), [HOOD](https://github.com/dolorousrtur/hood), [ContourCraft](https://github.com/dolorousrtur/ContourCraft), [VTO-Dataset](https://github.com/isantesteban/vto-dataset), and [SMPL](https://smpl.is.tue.mpg.de).
 
 ```bibtex
 @misc{zhou2026nedo,
   author = {Zhou, Jingyu and Zhou, Chenyang and Cao, Junjie and Macklin, Miles and Chen, Anka He},
-  title = {{Neural Deformable Optimizer}},
-  year = {2026},
-  url = {https://zhoujingyu.com/nedo.pdf},
+  title  = {{Neural Deformable Optimizer}},
+  year   = {2026},
+  url    = {https://zhoujingyu.com/nedo.pdf}
 }
 ```
 
-## 致谢
+## License
 
-本仓库基于官方 [NeDO (`zhojyu/nedo`)](https://github.com/zhojyu/nedo) 构建，`nedo/collision/` 中的 Divide and Truncate (DAT) 实现改编自 [Newton](https://github.com/newton-physics/newton)，MUSA 设备端 Warp 能力由摩尔线程 [`MooreThreads/warp-musa`](https://github.com/MooreThreads/warp-musa)（及 [`mujoco_warp_musa`](https://github.com/MooreThreads/mujoco_warp_musa) 生态）提供支持。预训练数据与评测场景资产分别来自 [HOOD](https://github.com/dolorousrtur/hood)、[ContourCraft](https://github.com/dolorousrtur/ContourCraft)、[VTO-Dataset](https://github.com/isantesteban/vto-dataset)、[Gaia](https://github.com/AnkaChan/Gaia)、[D-LAYERS](https://github.com/ftbabi/D-LAYERS_ICCV2023)、[Codim-IPC](https://github.com/ipc-sim/Codim-IPC) 与 [Newton](https://github.com/newton-physics/newton)。谨向上述项目作者致谢。
-
-## 开源许可
-
-本项目采用 [Apache License 2.0](LICENSE) 许可证开源。
+Source code is licensed under the [Apache License 2.0](LICENSE). Example assets and third-party training datasets remain subject to their respective upstream licenses and non-commercial research terms (e.g., SMPL, HOOD, ContourCraft, VTO-Dataset).
