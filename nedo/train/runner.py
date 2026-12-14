@@ -49,6 +49,7 @@ def build_optimizers(network, config, device: torch.device | None = None):
         adamw_kwargs["capturable"] = True
         adamw_kwargs["fused"] = True
     elif use_gpu:
+        adamw_kwargs["capturable"] = True
         adamw_kwargs["foreach"] = True
     optimizers = {"adamw": torch.optim.AdamW(other, **adamw_kwargs)}
     if matrix:
@@ -57,15 +58,123 @@ def build_optimizers(network, config, device: torch.device | None = None):
     return optimizers
 
 
+def _muon_lr_ratio(adjust_lr_fn: str | None, shape: torch.Size) -> float:
+    rows, cols = shape[:2]
+    if adjust_lr_fn is None or adjust_lr_fn == "original":
+        return math.sqrt(max(1.0, rows / cols))
+    if adjust_lr_fn == "match_rms_adamw":
+        return 0.2 * math.sqrt(max(rows, cols))
+    return 1.0
+
+
+def _capturable_newton_schulz(grad: torch.Tensor, ns_coefficients: tuple[float, float, float],
+                              ns_steps: int, eps: float) -> torch.Tensor:
+    a, b, c = ns_coefficients
+    ortho = grad.bfloat16()
+    transposed = grad.size(0) > grad.size(1)
+    if transposed:
+        ortho = ortho.T
+    ortho.div_(ortho.norm().clamp(min=eps))
+    for _ in range(ns_steps):
+        gram = ortho @ ortho.T
+        gram_update = torch.addmm(gram, gram, gram, beta=b, alpha=c)
+        ortho = torch.addmm(ortho, gram_update, ortho, beta=a)
+    if transposed:
+        ortho = ortho.T
+    return ortho
+
+
+def _capturable_newton_schulz_batched(batch_grads: torch.Tensor, ns_coefficients: tuple[float, float, float],
+                                      ns_steps: int, eps: float) -> torch.Tensor:
+    a, b, c = ns_coefficients
+    ortho = batch_grads.bfloat16()
+    norms = ortho.flatten(1).norm(dim=1).clamp(min=eps)[:, None, None]
+    ortho.div_(norms)
+    for _ in range(ns_steps):
+        gram = torch.bmm(ortho, ortho.transpose(1, 2))
+        gram_update = torch.baddbmm(gram, gram, gram, beta=b, alpha=c)
+        ortho = torch.baddbmm(ortho, gram_update, ortho, beta=a)
+    return ortho
+
+
+def _make_capturable_muon_step(optimizer: torch.optim.Muon):
+    @torch.no_grad()
+    def _step(closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in optimizer.param_groups:
+            lr = group["lr"]
+            wd = float(group["weight_decay"])
+            momentum = float(group["momentum"])
+            nesterov = bool(group["nesterov"])
+            ns_coeffs = group["ns_coefficients"]
+            ns_steps = int(group["ns_steps"])
+            eps = float(group["eps"])
+            adjust_fn = group["adjust_lr_fn"]
+            params = [p for p in group["params"] if p.grad is not None]
+            if not params:
+                continue
+            grads = [p.grad for p in params]
+            bufs = []
+            for p, g in zip(params, grads):
+                state = optimizer.state[p]
+                if "momentum_buffer" not in state:
+                    state["momentum_buffer"] = torch.zeros_like(g, memory_format=torch.preserve_format)
+                bufs.append(state["momentum_buffer"])
+            torch._foreach_lerp_(bufs, grads, 1.0 - momentum)
+            raw_updates = torch._foreach_lerp(grads, bufs, momentum) if nesterov else bufs
+
+            buckets: dict[tuple[int, int], list[tuple[torch.Tensor, bool, torch.Tensor]]] = {}
+            for p, u in zip(params, raw_updates):
+                trans = u.size(0) > u.size(1)
+                ut = u.T if trans else u
+                buckets.setdefault((ut.size(0), ut.size(1)), []).append((p, trans, ut))
+
+            if isinstance(lr, torch.Tensor) and wd != 0.0:
+                decay = 1.0 - lr * wd
+                for p in params:
+                    p.mul_(decay)
+            elif not isinstance(lr, torch.Tensor) and wd != 0.0:
+                torch._foreach_mul_(params, 1.0 - float(lr) * wd)
+
+            for entries in buckets.values():
+                if len(entries) == 1:
+                    p, _, u_orig = entries[0]
+                    upd = _capturable_newton_schulz(
+                        p.grad.lerp(optimizer.state[p]["momentum_buffer"], momentum)
+                        if nesterov else optimizer.state[p]["momentum_buffer"],
+                        ns_coeffs, ns_steps, eps).to(p.dtype)
+                    ratio = _muon_lr_ratio(adjust_fn, p.shape)
+                    if isinstance(lr, torch.Tensor):
+                        p.addcmul_(upd, lr, value=-ratio)
+                    else:
+                        p.add_(upd, alpha=-float(lr) * ratio)
+                else:
+                    stacked = torch.stack([ut for _, _, ut in entries], dim=0)
+                    orthos = _capturable_newton_schulz_batched(stacked, ns_coeffs, ns_steps, eps)
+                    for idx, (p, trans, _) in enumerate(entries):
+                        upd_i = (orthos[idx].T if trans else orthos[idx]).to(p.dtype)
+                        ratio = _muon_lr_ratio(adjust_fn, p.shape)
+                        if isinstance(lr, torch.Tensor):
+                            p.addcmul_(upd_i, lr, value=-ratio)
+                        else:
+                            p.add_(upd_i, alpha=-float(lr) * ratio)
+        return loss
+
+    return _step
+
+
 class GraphedOptimizers:
-    """Wrap AdamW + compiled Muon with a single CUDA Graph once lazy optimizer states exist."""
+    """Wrap AdamW + Muon with a single CUDA/MUSA Graph once lazy optimizer states exist."""
 
     def __init__(self, optimizers, network, device, batch_size: int):
         self.optimizers = optimizers
         self.network = network
         self.device = device
         self.batch_size = batch_size
-        self._use_graph = device.type == "cuda"
+        self._use_graph = is_gpu_device(device)
         self._graph = None
         self._stream = None
         self._captured_grads = None
@@ -75,12 +184,20 @@ class GraphedOptimizers:
             if "muon" in optimizers:
                 optimizer = optimizers["muon"]
                 for group in optimizer.param_groups:
-                    group["lr"] = torch.tensor(float(group["lr"]), device=device)
-                optimizer.step = torch.compile(optimizer.step, mode="default", fullgraph=True)
+                    group["lr"] = torch.tensor(float(group["lr"]), dtype=torch.float32, device=device)
+                if device.type == "cuda":
+                    optimizer.step = torch.compile(optimizer.step, mode="default", fullgraph=True)
+                else:
+                    optimizer.step = _make_capturable_muon_step(optimizer)
             if "adamw" in optimizers:
-                for group in optimizers["adamw"].param_groups:
+                adamw = optimizers["adamw"]
+                for group in adamw.param_groups:
                     group["capturable"] = True
-                    group["lr"] = torch.tensor(float(group["lr"]), device=device)
+                    group["lr"] = torch.tensor(float(group["lr"]), dtype=torch.float32, device=device)
+                for p_state in adamw.state.values():
+                    step_t = p_state.get("step")
+                    if isinstance(step_t, torch.Tensor) and step_t.device != device:
+                        p_state["step"] = step_t.to(device=device, dtype=torch.float32)
 
     def set_lr(self, rate: float):
         for optimizer in self.optimizers.values():

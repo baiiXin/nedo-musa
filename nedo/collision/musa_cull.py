@@ -32,6 +32,20 @@ void musa_elasticity_gradient(
     torch::Tensor gradient,
     int64_t stream_ptr);
 
+void musa_elasticity_total_and_grad(
+    torch::Tensor x,
+    torch::Tensor faces,
+    torch::Tensor dm,
+    torch::Tensor area,
+    torch::Tensor hinges,
+    torch::Tensor bending_weight,
+    double mu,
+    double bulk,
+    double slope,
+    torch::Tensor gradient,
+    torch::Tensor total_out,
+    int64_t stream_ptr);
+
 void musa_energy_build_and_cull(
     torch::Tensor x,
     torch::Tensor faces,
@@ -155,6 +169,7 @@ __device__ __forceinline__ bool qbox16_overlaps(const uint4& a, const uint4& b) 
         && ((a.z >> 16) >= (b.z & 0xffffu) && (b.z >> 16) >= (a.z & 0xffffu));
 }
 
+template <bool kAccumEnergy>
 __global__ void stretching_grad_kernel(
     const float* __restrict__ x,
     const int32_t* __restrict__ faces,
@@ -164,80 +179,125 @@ __global__ void stretching_grad_kernel(
     float bulk,
     float slope,
     float* __restrict__ grad,
+    float* __restrict__ total_out,
     int n_faces)
 {
-    const int idx = blockIdx.x * 256 + threadIdx.x;
-    if (idx >= n_faces) return;
-    const int i = faces[idx * 3 + 0];
-    const int j = faces[idx * 3 + 1];
-    const int k = faces[idx * 3 + 2];
-    const Vec3 xi = load_v3(x, i);
-    const Vec3 a = load_v3(x, j) - xi;
-    const Vec3 b = load_v3(x, k) - xi;
-    const float4 d = dm[idx];  // d.x = dm[0,0], d.y = dm[0,1], d.z = dm[1,0], d.w = dm[1,1]
-    const Vec3 f0 = a * d.x + b * d.z;
-    const Vec3 f1 = a * d.y + b * d.w;
-    const Vec3 cr = cross_v3(f0, f1);
-    const float det = dot_v3(cr, cr);
-    const float ratio = sqrtf(fmaxf(det, 1.0e-20f));
-    const float deriv = (det < 1.0e-20f) ? slope : ((bulk * (ratio - 1.0f) - mu) / (2.0f * ratio));
-    const float ar = area_arr[idx];
-    const Vec3 p0 = ar * (mu * f0 + (2.0f * deriv) * cross_v3(f1, cr));
-    const Vec3 p1 = ar * (mu * f1 + (2.0f * deriv) * cross_v3(cr, f0));
-    const Vec3 g1 = p0 * d.x + p1 * d.y;
-    const Vec3 g2 = p0 * d.z + p1 * d.w;
-    atomic_add_v3(grad, i, make_v3(-g1.x - g2.x, -g1.y - g2.y, -g1.z - g2.z));
-    atomic_add_v3(grad, j, g1);
-    atomic_add_v3(grad, k, g2);
+    __shared__ float s_sum[256];
+    const int tid = threadIdx.x;
+    const int idx = blockIdx.x * 256 + tid;
+    float e_val = 0.0f;
+    if (idx < n_faces) {
+        const int i = faces[idx * 3 + 0];
+        const int j = faces[idx * 3 + 1];
+        const int k = faces[idx * 3 + 2];
+        const Vec3 xi = load_v3(x, i);
+        const Vec3 a = load_v3(x, j) - xi;
+        const Vec3 b = load_v3(x, k) - xi;
+        const float4 d = dm[idx];  // d.x = dm[0,0], d.y = dm[0,1], d.z = dm[1,0], d.w = dm[1,1]
+        const Vec3 f0 = a * d.x + b * d.z;
+        const Vec3 f1 = a * d.y + b * d.w;
+        const Vec3 cr = cross_v3(f0, f1);
+        const float det = dot_v3(cr, cr);
+        const float ratio = sqrtf(fmaxf(det, 1.0e-20f));
+        const float ar = area_arr[idx];
+        if constexpr (kAccumEnergy) {
+            const float invar = dot_v3(f0, f0) + dot_v3(f1, f1);
+            float density = 0.5f * mu * (invar - 2.0f * ratio) + 0.5f * bulk * (ratio - 1.0f) * (ratio - 1.0f);
+            if (det < 1.0e-20f) {
+                density += slope * (det - 1.0e-20f);
+            }
+            e_val = ar * density;
+        }
+        const float deriv = (det < 1.0e-20f) ? slope : ((bulk * (ratio - 1.0f) - mu) / (2.0f * ratio));
+        const Vec3 p0 = ar * (mu * f0 + (2.0f * deriv) * cross_v3(f1, cr));
+        const Vec3 p1 = ar * (mu * f1 + (2.0f * deriv) * cross_v3(cr, f0));
+        const Vec3 g1 = p0 * d.x + p1 * d.y;
+        const Vec3 g2 = p0 * d.z + p1 * d.w;
+        atomic_add_v3(grad, i, make_v3(-g1.x - g2.x, -g1.y - g2.y, -g1.z - g2.z));
+        atomic_add_v3(grad, j, g1);
+        atomic_add_v3(grad, k, g2);
+    }
+    if constexpr (kAccumEnergy) {
+        s_sum[tid] = e_val;
+        __syncthreads();
+        for (int offset = 128; offset > 0; offset >>= 1) {
+            if (tid < offset) s_sum[tid] += s_sum[tid + offset];
+            __syncthreads();
+        }
+        if (tid == 0 && (s_sum[0] != 0.0f || !isfinite(s_sum[0]))) {
+            atomicAdd(total_out, s_sum[0]);
+        }
+    }
 }
 
 __device__ __forceinline__ Vec3 normal_deriv(const Vec3& n, float len, const Vec3& g) {
     return (g - n * dot_v3(n, g)) * (1.0f / len);
 }
 
+template <bool kAccumEnergy>
 __global__ void bending_grad_kernel(
     const float* __restrict__ x,
     const int4* __restrict__ hinges,
     const float* __restrict__ weight_arr,
     float* __restrict__ grad,
+    float* __restrict__ total_out,
     int n_hinges)
 {
-    const int idx = blockIdx.x * 256 + threadIdx.x;
-    if (idx >= n_hinges) return;
-    const int4 h = hinges[idx];
-    const Vec3 x0 = load_v3(x, h.x);
-    const Vec3 x1 = load_v3(x, h.y);
-    const Vec3 x2 = load_v3(x, h.z);
-    const Vec3 x3 = load_v3(x, h.w);
-    const Vec3 a = x2 - x0, b = x3 - x0, c = x3 - x1, d = x2 - x1;
-    const Vec3 first = cross_v3(a, b);
-    const Vec3 second = cross_v3(c, d);
-    const Vec3 edge = x3 - x2;
-    const float al = sqrtf(dot_v3(first, first));
-    const float bl = sqrtf(dot_v3(second, second));
-    const float el = sqrtf(dot_v3(edge, edge));
-    if (al >= 1.0e-6f && bl >= 1.0e-6f && el >= 1.0e-6f) {
-        const Vec3 n1 = first * (1.0f / al);
-        const Vec3 n2 = second * (1.0f / bl);
-        const Vec3 tangent = edge * (1.0f / el);
-        const Vec3 cr = cross_v3(n1, n2);
-        const float cosine = dot_v3(n1, n2);
-        const float sine = dot_v3(tangent, cr);
-        const float angle = atan2f(sine, cosine);
-        const float scale = weight_arr[idx] * angle / (cosine * cosine + sine * sine);
-        const float dc = -sine * scale;
-        const float ds = cosine * scale;
-        const Vec3 g1 = normal_deriv(n1, al, dc * n2 + ds * cross_v3(n2, tangent));
-        const Vec3 g2 = normal_deriv(n2, bl, dc * n1 + ds * cross_v3(tangent, n1));
-        const Vec3 ge = normal_deriv(tangent, el, ds * cr);
-        const Vec3 ga = cross_v3(b, g1);
-        const Vec3 gb = cross_v3(g1, a);
-        const Vec3 gc = cross_v3(d, g2);
-        const Vec3 gd = cross_v3(g2, c);
-        atomic_add_v3(grad, h.x, make_v3(-ga.x - gb.x, -ga.y - gb.y, -ga.z - gb.z));
-        atomic_add_v3(grad, h.y, make_v3(-gc.x - gd.x, -gc.y - gd.y, -gc.z - gd.z));
-        atomic_add_v3(grad, h.z, ga + gd - ge);
-        atomic_add_v3(grad, h.w, gb + gc + ge);
+    __shared__ float s_sum[256];
+    const int tid = threadIdx.x;
+    const int idx = blockIdx.x * 256 + tid;
+    float e_val = 0.0f;
+    if (idx < n_hinges) {
+        const int4 h = hinges[idx];
+        const Vec3 x0 = load_v3(x, h.x);
+        const Vec3 x1 = load_v3(x, h.y);
+        const Vec3 x2 = load_v3(x, h.z);
+        const Vec3 x3 = load_v3(x, h.w);
+        const Vec3 a = x2 - x0, b = x3 - x0, c = x3 - x1, d = x2 - x1;
+        const Vec3 first = cross_v3(a, b);
+        const Vec3 second = cross_v3(c, d);
+        const Vec3 edge = x3 - x2;
+        const float al = sqrtf(dot_v3(first, first));
+        const float bl = sqrtf(dot_v3(second, second));
+        const float el = sqrtf(dot_v3(edge, edge));
+        if (al >= 1.0e-6f && bl >= 1.0e-6f && el >= 1.0e-6f) {
+            const Vec3 n1 = first * (1.0f / al);
+            const Vec3 n2 = second * (1.0f / bl);
+            const Vec3 tangent = edge * (1.0f / el);
+            const Vec3 cr = cross_v3(n1, n2);
+            const float cosine = dot_v3(n1, n2);
+            const float sine = dot_v3(tangent, cr);
+            const float angle = atan2f(sine, cosine);
+            const float w = weight_arr[idx];
+            if constexpr (kAccumEnergy) {
+                e_val = 0.5f * w * angle * angle;
+            }
+            const float scale = w * angle / (cosine * cosine + sine * sine);
+            const float dc = -sine * scale;
+            const float ds = cosine * scale;
+            const Vec3 g1 = normal_deriv(n1, al, dc * n2 + ds * cross_v3(n2, tangent));
+            const Vec3 g2 = normal_deriv(n2, bl, dc * n1 + ds * cross_v3(tangent, n1));
+            const Vec3 ge = normal_deriv(tangent, el, ds * cr);
+            const Vec3 ga = cross_v3(b, g1);
+            const Vec3 gb = cross_v3(g1, a);
+            const Vec3 gc = cross_v3(d, g2);
+            const Vec3 gd = cross_v3(g2, c);
+            atomic_add_v3(grad, h.x, make_v3(-ga.x - gb.x, -ga.y - gb.y, -ga.z - gb.z));
+            atomic_add_v3(grad, h.y, make_v3(-gc.x - gd.x, -gc.y - gd.y, -gc.z - gd.z));
+            atomic_add_v3(grad, h.z, ga + gd - ge);
+            atomic_add_v3(grad, h.w, gb + gc + ge);
+        }
+    }
+    if constexpr (kAccumEnergy) {
+        s_sum[tid] = e_val;
+        __syncthreads();
+        for (int offset = 128; offset > 0; offset >>= 1) {
+            if (tid < offset) s_sum[tid] += s_sum[tid + offset];
+            __syncthreads();
+        }
+        if (tid == 0 && (s_sum[0] != 0.0f || !isfinite(s_sum[0]))) {
+            atomicAdd(total_out, s_sum[0]);
+        }
     }
 }
 
@@ -508,7 +568,7 @@ void musa_elasticity_gradient(
     const int n_hinges = static_cast<int>(hinges.size(0));
     if (n_faces > 0) {
         const unsigned int fg = static_cast<unsigned int>((n_faces + 255) / 256);
-        stretching_grad_kernel<<<fg, 256, 0, stream>>>(
+        stretching_grad_kernel<false><<<fg, 256, 0, stream>>>(
             x.data_ptr<float>(),
             faces.data_ptr<int32_t>(),
             reinterpret_cast<const float4*>(dm.data_ptr<float>()),
@@ -517,15 +577,61 @@ void musa_elasticity_gradient(
             static_cast<float>(bulk),
             static_cast<float>(slope),
             gradient.data_ptr<float>(),
+            nullptr,
             n_faces);
     }
     if (n_hinges > 0) {
         const unsigned int hg = static_cast<unsigned int>((n_hinges + 255) / 256);
-        bending_grad_kernel<<<hg, 256, 0, stream>>>(
+        bending_grad_kernel<false><<<hg, 256, 0, stream>>>(
             x.data_ptr<float>(),
             reinterpret_cast<const int4*>(hinges.data_ptr<int32_t>()),
             bending_weight.data_ptr<float>(),
             gradient.data_ptr<float>(),
+            nullptr,
+            n_hinges);
+    }
+}
+
+void musa_elasticity_total_and_grad(
+    torch::Tensor x,
+    torch::Tensor faces,
+    torch::Tensor dm,
+    torch::Tensor area,
+    torch::Tensor hinges,
+    torch::Tensor bending_weight,
+    double mu,
+    double bulk,
+    double slope,
+    torch::Tensor gradient,
+    torch::Tensor total_out,
+    int64_t stream_ptr)
+{
+    musaStream_t stream = reinterpret_cast<musaStream_t>(static_cast<uintptr_t>(stream_ptr));
+    const int n_faces = static_cast<int>(faces.size(0));
+    const int n_hinges = static_cast<int>(hinges.size(0));
+    float* tot_ptr = total_out.data_ptr<float>();
+    if (n_faces > 0) {
+        const unsigned int fg = static_cast<unsigned int>((n_faces + 255) / 256);
+        stretching_grad_kernel<true><<<fg, 256, 0, stream>>>(
+            x.data_ptr<float>(),
+            faces.data_ptr<int32_t>(),
+            reinterpret_cast<const float4*>(dm.data_ptr<float>()),
+            area.data_ptr<float>(),
+            static_cast<float>(mu),
+            static_cast<float>(bulk),
+            static_cast<float>(slope),
+            gradient.data_ptr<float>(),
+            tot_ptr,
+            n_faces);
+    }
+    if (n_hinges > 0) {
+        const unsigned int hg = static_cast<unsigned int>((n_hinges + 255) / 256);
+        bending_grad_kernel<true><<<hg, 256, 0, stream>>>(
+            x.data_ptr<float>(),
+            reinterpret_cast<const int4*>(hinges.data_ptr<int32_t>()),
+            bending_weight.data_ptr<float>(),
+            gradient.data_ptr<float>(),
+            tot_ptr,
             n_hinges);
     }
 }
@@ -682,6 +788,7 @@ def load_musa_cull_ext():
         musa_sources=[_MUSA_SRC],
         functions=[
             "musa_elasticity_gradient",
+            "musa_elasticity_total_and_grad",
             "musa_energy_build_and_cull",
             "musa_dat_init_and_cull",
         ],

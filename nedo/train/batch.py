@@ -109,7 +109,7 @@ class _TrajectoryBatchBuffer:
         dev_str = str(device)
         self._ring = []
         for _ in range(self._slots):
-            host = wp.empty(self._capacity, dtype=EnergyTrajectory, device="cpu", pinned=device.type == "cuda")
+            host = wp.empty(self._capacity, dtype=EnergyTrajectory, device="cpu", pinned=is_gpu_device(device))
             dev = wp.empty(self._capacity, dtype=EnergyTrajectory, device=dev_str)
             buf = (c_type * self._capacity).from_address(host.ptr)
             self._ring.append((host, dev, buf))
@@ -218,8 +218,15 @@ class BatchedEnergy:
         self.bins = max(e.solver.energy.bins for e in episodes)
         self.body_stiffness = float(body_stiffness)
         self.cloth_stiffness = float(cloth_stiffness)
+        self._use_musa_energy = bool(episodes) and all(
+            e.solver.energy._musa_cull_ext is not None and e.solver.energy.has_cloth_elasticity
+            for e in episodes
+        )
         self.ctypes = []
         self.counts = []
+        if self._use_musa_energy:
+            self.count = self.bins
+            return
         for episode in episodes:
             cache = getattr(episode, "_cache", None)
             ct = None if cache is None else cache.trajectory_ct
@@ -241,6 +248,21 @@ class BatchedEnergy:
             self.ctypes.append(ct)
             self.counts.append(count)
         self.count = max(self.counts)
+
+    def _episode_state_refs(self, episode, sl: slice, inertial, current):
+        cache = getattr(episode, "_cache", None)
+        refs = None if cache is None else cache.refs
+        in_ep = inertial[sl] if inertial is not None else (
+            refs[2] if refs is not None else episode.state.inertial.contiguous()
+        )
+        cur_ep = current[sl] if current is not None else (
+            refs[3] if refs is not None else episode.state.positions.contiguous()
+        )
+        bc_ep = refs[0] if refs is not None else episode.state.body_contact
+        snap_ep = refs[1] if refs is not None else episode.state.collision_snapshot
+        pairs_ep = None if snap_ep is None else snap_ep.contacts
+        cloth_k = self.cloth_stiffness if episode.cloth_contact else 0.0
+        return in_ep, cur_ep, bc_ep, pairs_ep, cloth_k
 
     def _patch_io(self, candidate, grad, inertial, current, *, rows=None, values=None):
         cand_ptr = candidate.data_ptr()
@@ -272,6 +294,24 @@ class BatchedEnergy:
 
     @torch.no_grad()
     def gradient(self, candidate, inertial=None, current=None, rows=None, out=None):
+        if self._use_musa_energy:
+            grad = torch.empty_like(candidate) if out is None else out
+            selected_set = None if rows is None else set(rows)
+            offset = 0
+            for row, (episode, size) in enumerate(zip(self.episodes, self.sizes)):
+                sl = slice(offset, offset + size)
+                if selected_set is None or row in selected_set:
+                    in_ep, cur_ep, bc_ep, pairs_ep, cloth_k = self._episode_state_refs(
+                        episode, sl, inertial, current)
+                    episode.solver.energy.gradient(
+                        candidate[sl], in_ep, cur_ep, bc_ep,
+                        cloth_pairs=pairs_ep, cloth_stiffness=cloth_k,
+                        body_stiffness=self.body_stiffness, out=grad[sl])
+                elif out is None:
+                    grad[sl].zero_()
+                offset += size
+            return grad
+
         grad = torch.zeros_like(candidate) if out is None else out.zero_()
         active, max_count = self._patch_io(candidate, grad, inertial, current, rows=rows)
         if active:
@@ -283,6 +323,20 @@ class BatchedEnergy:
     @torch.no_grad()
     def total_and_gradient(self, candidate, inertial=None, current=None):
         values = candidate.new_zeros((len(self.sizes), _TOTAL_ENERGY_BINS))
+        if self._use_musa_energy:
+            grad = torch.empty_like(candidate)
+            offset = 0
+            for row, (episode, size) in enumerate(zip(self.episodes, self.sizes)):
+                sl = slice(offset, offset + size)
+                in_ep, cur_ep, bc_ep, pairs_ep, cloth_k = self._episode_state_refs(
+                    episode, sl, inertial, current)
+                episode.solver.energy._accumulate_total_and_gradient(
+                    candidate[sl], in_ep, cur_ep, values[row], grad[sl], bc_ep,
+                    cloth_pairs=pairs_ep, cloth_stiffness=cloth_k,
+                    body_stiffness=self.body_stiffness)
+                offset += size
+            return values.sum(-1), grad
+
         grad = torch.zeros_like(candidate)
         active, max_count = self._patch_io(candidate, grad, inertial, current, values=values)
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
@@ -303,6 +357,7 @@ class BatchedEnergy:
                 e.state.body_contact, e.state.collision_snapshot.contacts,
                 self.body_stiffness, self.cloth_stiffness if e.cloth_contact else 0.0)
             for e in self.episodes]
+        max_count = max(t.count for t in trajectories)
         offset = 0
         for row, (trajectory, size) in enumerate(zip(trajectories, self.sizes)):
             nodes = slice(offset, offset + size)
@@ -311,7 +366,7 @@ class BatchedEnergy:
             offset += size
         with wp.ScopedStream(warp_stream(candidate.device), sync_enter=False, sync_exit=False):
             dev_arr = wp.array(trajectories, dtype=EnergyTrajectory, device=str(candidate.device))
-            wp.launch(_physical_energy_batch, (len(self.sizes), self.count), inputs=[dev_arr])
+            wp.launch(_physical_energy_batch, (len(self.sizes), max_count), inputs=[dev_arr])
         return values.sum(-1), gradients
 
     def terms(self, candidate, inertial, current, node_ids):
@@ -421,6 +476,8 @@ class _StaticGraphBucket:
         self.batch_size = batch_size
         self.n_cap = n_cap
         self.e_cap = e_cap
+        self._use_i32_csr = device.type == "musa"
+        csr_dtype = torch.int32 if self._use_i32_csr else torch.int64
 
         self.gradient = torch.zeros(n_cap, 3, device=device)
         self.last_gradient = torch.zeros(n_cap, 3, device=device)
@@ -429,22 +486,29 @@ class _StaticGraphBucket:
         self.pinned = torch.ones(n_cap, dtype=torch.bool, device=device)
         self.lengths = torch.ones(batch_size + 1, dtype=torch.int64, device=device)
         self.node_ids = torch.full((n_cap,), batch_size, dtype=torch.int64, device=device)
-        self.neighbors = torch.zeros(e_cap, dtype=torch.int64, device=device)
-        self.row_ptr = torch.zeros(n_cap + 1, dtype=torch.int64, device=device)
+        self.neighbors = torch.zeros(e_cap, dtype=csr_dtype, device=device)
+        self.row_ptr = torch.zeros(n_cap + 1, dtype=csr_dtype, device=device)
         self.upstream_grad = torch.zeros(n_cap, 3, device=device)
         self._seg_range = torch.arange(batch_size, device=device, dtype=torch.int64)
-        self._pad_v = torch.arange(n_cap + 1, device=device, dtype=torch.int64)
-        self._pad_e = torch.arange(e_cap, device=device, dtype=torch.int64)
-        self._lens_host = torch.empty(batch_size + 1, dtype=torch.int64, pin_memory=(device.type == "cuda"))
+        self._pad_v = None if self._use_i32_csr else torch.arange(n_cap + 1, device=device, dtype=torch.int64)
+        self._pad_e = None if self._use_i32_csr else torch.arange(e_cap, device=device, dtype=torch.int64)
+        self._lens_host = torch.empty(batch_size + 1, dtype=torch.int64, pin_memory=is_gpu_device(device))
 
-        # Valid non-empty dummy inputs for warmup/capture (sum(lengths) == n_cap, edges evenly distributed).
+        # Valid non-empty dummy inputs for warmup/capture (sum(lengths) == n_cap).
         self.lengths.fill_(1)
         self.lengths[batch_size] = n_cap - batch_size
         self.node_ids[:batch_size].copy_(self._seg_range)
         self.node_ids[batch_size:].fill_(batch_size)
         self.pinned[:batch_size].fill_(False)
-        self.row_ptr.copy_((self._pad_v * e_cap) // n_cap)
-        self.neighbors.copy_((self._pad_e * n_cap) // e_cap)
+        if self._use_i32_csr:
+            # Symmetric self-loop CSR graph for zero-atomic symmetric CSR backward capture.
+            arange_v = torch.arange(n_cap, device=device, dtype=csr_dtype)
+            self.row_ptr[:n_cap].copy_(arange_v)
+            self.row_ptr[n_cap] = n_cap
+            self.neighbors[:n_cap].copy_(arange_v)
+        else:
+            self.row_ptr.copy_((self._pad_v * e_cap) // n_cap)
+            self.neighbors.copy_((self._pad_e * n_cap) // e_cap)
 
         capture_stream.wait_stream(gpu_current_stream(device))
         override_fn = getattr(torch.autograd.graph, "set_override_stale_capture_stream", None)
@@ -496,20 +560,24 @@ class _StaticGraphBucket:
         v_off = 0
         e_off = 0
         for graph in graphs:
-            nv = len(graph.row_ptr) - 1
-            ne = len(graph.neighbors)
-            torch.add(graph.neighbors, v_off, out=self.neighbors[e_off:e_off + ne])
-            torch.add(graph.row_ptr[:-1], e_off, out=self.row_ptr[v_off:v_off + nv])
+            nb, rp = graph.i32_csr() if self._use_i32_csr else (graph.neighbors, graph.row_ptr)
+            nv = len(rp) - 1
+            ne = len(nb)
+            torch.add(nb, v_off, out=self.neighbors[e_off:e_off + ne])
+            torch.add(rp[:-1], e_off, out=self.row_ptr[v_off:v_off + nv])
             v_off += nv
             e_off += ne
-        n_pad = self.n_cap - v_off
-        e_pad = self.e_cap - e_off
-        if e_pad > 0:
-            # Spread padded edges evenly across dummy vertices to avoid single-vertex hotspot/contention.
-            self.neighbors[e_off:].copy_(v_off + (self._pad_e[:e_pad] * n_pad) // e_pad)
-            self.row_ptr[v_off:].copy_(e_off + (self._pad_v[:n_pad + 1] * e_pad) // n_pad)
-        else:
+        if self._use_i32_csr:
             self.row_ptr[v_off:].fill_(e_off)
+        else:
+            n_pad = self.n_cap - v_off
+            e_pad = self.e_cap - e_off
+            if e_pad > 0:
+                # Spread padded edges evenly across dummy vertices to avoid single-vertex hotspot/contention.
+                self.neighbors[e_off:].copy_(v_off + (self._pad_e[:e_pad] * n_pad) // e_pad)
+                self.row_ptr[v_off:].copy_(e_off + (self._pad_v[:n_pad + 1] * e_pad) // n_pad)
+            else:
+                self.row_ptr[v_off:].fill_(e_off)
         return lengths
 
     def backward(self, proposal_grad: torch.Tensor, n_verts: int, *, has_pins: bool):

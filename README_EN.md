@@ -19,7 +19,7 @@ Built on `torch_musa` and [`MooreThreads/warp-musa`](https://github.com/MooreThr
 - **`muBLAS` FP16 TensorCore + Fused MUSA C++ GNN Optimizer** (`nedo/nn/musa_fused.py`): Replaces register-spilling Triton GNN kernels with `muBLAS` FP16 GEMMs and six 384-thread (`3 × 128`-lane hardware warps) `mcc -O3` C++ kernels featuring deterministic two-level FP32 neighbor-mean reduction, accelerating a 21k-vertex GNN pass from `198.6 ms` to **`1.18 ms` (`168×` speedup)**.
 - **128-Lane Sub-Warp Spatial-Hash Broadphase & Narrowphase** (`nedo/collision/musa_hash.py`): Pairs a zero-CUB 3-pass × 6-bit `MUSAGraph`-capturable stable 18-bit radix sort (preserving intra-cell Morton locality) with an `8 rows × 16 lanes` barrier-free sub-warp narrowphase kernel and L2-resident 8-byte `uint2` 10-bit conservative quantized AABBs (`4.41 ms/call` full `GridQuery` on `basketball`).
 - **16-Bit Conservative AABB CTA-Compacted Culling & Low-Register Elasticity** (`nedo/collision/musa_cull.py`): Accelerates contact-energy and DAT broadphase culling over multi-million Verlet pair lists via 128-bit `uint4` (`0.122 mm` conservative 16-bit AABB) loads and 256-thread shared-memory atomic compaction, paired with native low-register stretching/bending gradient kernels (`dat_pos_err = 0.0` vs Warp).
-- **Hardware Conditional `MUSAGraph` Inference & Training** (`nedo/solver/graph.py`, `nedo/train/`): Supports multi-step GPU-resident conditional `MUSAGraph` (`WHILE` / `IF` nodes) rollouts and `MUSAGraph`-captured forward/backward `TrainingBatch` updates with `Muon` + `AdamW`, while retaining full backward compatibility on CUDA GPUs.
+- **Hardware Conditional `MUSAGraph` Inference & High-Throughput Training** (`nedo/solver/graph.py`, `nedo/nn/musa_csr.py`, `nedo/train/`): Supports multi-step GPU-resident conditional `MUSAGraph` (`WHILE` / `IF` nodes) rollouts and accelerates self-supervised training via zero-atomic symmetric CSR neighbor-mean forward/backward kernels, single-CTA-per-segment fused node-feature and backward-normalization kernels, 64/128-way Split-K `Linear` weight-gradient GEMMs, 2-pass AABB-culled `BatchedEnergy`, and `MUSAGraph`-captured 3D-batched `Muon` + `AdamW` (`~32–47 ms/step` on official `train.yaml` `batch_size=8`, completing 500,000 steps in **`~4.5–5.5 hours`** on a single MTT S4000), while retaining full backward compatibility on CUDA GPUs.
 
 ## Installation
 
@@ -40,7 +40,7 @@ python -m pip install numpy scipy PyYAML trimesh smplx
 python -m pip install pyvista imageio-ffmpeg
 ```
 
-On first launch, the MUSA C++ extensions (`musa_fused.py`, `musa_hash.py`, `musa_cull.py`) compile automatically via `mcc -O3` and cache their shared libraries by SHA-256 digest under `~/.cache/nedo_musa_ext/`.
+On first launch, the MUSA C++ extensions (`musa_fused.py`, `musa_csr.py`, `musa_hash.py`, `musa_cull.py`) compile automatically via `mcc -O3` and cache their shared libraries by SHA-256 digest under `~/.cache/nedo_musa_ext/`.
 
 ## Inference
 
@@ -188,7 +188,7 @@ python prepare_data.py --config train.yaml
 
 ### Start Training
 
-Training runs with `MUSAGraph`-captured `TrainingBatch` forward/backward graphs and `Muon` + `AdamW` (`~285 ms/step` on single-layer `batch_size=4`, `~497 ms/step` on mixed single/multi-layer `68k` vertices/step on MTT S4000):
+Training runs with static-bucketed `MUSAGraph` forward/backward capture, zero-atomic CSR graph aggregation, Split-K `Linear` weight gradients, and `MUSAGraph`-captured 3D-batched `Muon` + `AdamW` (on a single MTT S4000 with official `train.yaml` `batch_size=8` and `~41.5k` mean vertices/step: **`~47 ms/step`** during early `horizon=1` ramp and **`~32 ms/step`** in long-horizon steady state, completing all 500,000 steps in **`~4.5–5.5 hours`**):
 
 ```bash
 python train.py --config train.yaml --output outputs/train
@@ -206,7 +206,7 @@ nedo-musa/
 ├── nedo/               # Core library
 │   ├── collision/      # MUSA sub-warp spatial hash (musa_hash.py), 16-bit culling (musa_cull.py), body BVH, DAT
 │   ├── energy/         # Elasticity, contact, and stitches
-│   ├── nn/             # Neural network and muBLAS FP16 + MUSA C++ fused optimizer (musa_fused.py)
+│   ├── nn/             # Neural network, FP16 inference fusion (musa_fused.py), and training CSR/feature kernels (musa_csr.py)
 │   ├── solver/         # Solver and hardware conditional MUSAGraph / CUDAGraph
 │   └── train/          # Self-supervised training loop, dataset, and SMPL helpers
 ├── config.yaml         # Default configuration

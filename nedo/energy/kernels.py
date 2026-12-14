@@ -316,6 +316,33 @@ def vertex_gradient(
 
 
 @wp.kernel(module="unique", enable_backward=False)
+def vertex_total_energy_grad(
+    x: wp.array[wp.vec3], inertial: wp.array[wp.vec3], current: wp.array[wp.vec3],
+    mass: wp.array[float], dt: float, gravity: float,
+    points: wp.array2d[wp.vec3], body_displacement: wp.array2d[wp.vec3], normals: wp.array2d[wp.vec3],
+    body_radius: float, body_stiffness: float, friction: float, epsilon: float,
+    gradient: wp.array[wp.vec3], values_row: wp.array[float],
+):
+    i = wp.tid()
+    displacement = x[i] - inertial[i]
+    inv_dt2 = 1.0 / (dt * dt)
+    m = mass[i]
+    e_sum = 0.5 * m * wp.dot(displacement, displacement) * inv_dt2
+    e_sum += gravity * m * x[i][1]
+    total = m * displacement * inv_dt2
+    total[1] += gravity * m
+    if points.shape[0] > 0:
+        energy, work, contact_grad, slip_grad = _body_contact_terms(
+            i, x[i], current[i], points, body_displacement, normals,
+            body_radius, body_stiffness, friction, epsilon)
+        e_sum += energy + work
+        total += contact_grad + slip_grad
+    gradient[i] = total
+    if e_sum != 0.0 or not wp.isfinite(e_sum):
+        wp.atomic_add(values_row, i % values_row.shape[0], e_sum)
+
+
+@wp.kernel(module="unique", enable_backward=False)
 def elasticity_gradient(
     x: wp.array[wp.vec3], faces: wp.array2d[wp.int32], dm: wp.array3d[float], area: wp.array[float],
     hinges: wp.array2d[wp.int32], bending_weight: wp.array[float],
@@ -384,6 +411,26 @@ def _scatter_contact_gradient(
         force = contact_force + slip_gradient
         for corner in range(4):
             wp.atomic_add(gradient, ids[corner], weights[corner] * force)
+
+
+@wp.func
+def _scatter_contact_energy_and_gradient(
+    separation: wp.vec3, ids: wp.vec4i, weights: wp.vec4,
+    x: wp.array[wp.vec3], current: wp.array[wp.vec3],
+    radius: float, stiffness: float, friction: float, epsilon: float,
+    bin_slot: int, gradient: wp.array[wp.vec3], values_row: wp.array[float],
+):
+    active, value, work, contact_force, slip_gradient = _cloth_contact_terms(
+        separation, ids, weights, x, current, radius, stiffness, friction, epsilon)
+    if active:
+        e_val = value + work
+        if e_val != 0.0 or not wp.isfinite(e_val):
+            wp.atomic_add(values_row, bin_slot, e_val)
+        force = contact_force + slip_gradient
+        for corner in range(4):
+            wp.atomic_add(gradient, ids[corner], weights[corner] * force)
+    elif not wp.isfinite(value):
+        wp.atomic_add(values_row, bin_slot, value)
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -471,6 +518,57 @@ def cloth_ee_gradient(
             _scatter_contact_gradient(
                 separation, ids, weights, x, current,
                 radius, stiffness, friction, epsilon, gradient)
+        idx += stride
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def cloth_vt_total_energy_grad(
+    x: wp.array[wp.vec3], current: wp.array[wp.vec3], faces: wp.array2d[wp.int32],
+    vertices: wp.array[wp.int32], face_ids: wp.array[wp.int32],
+    radius: float, stiffness: float, friction: float, epsilon: float,
+    active_vt: wp.array[wp.int32], active_counts: wp.array[wp.int32],
+    stride: int, gradient: wp.array[wp.vec3], values_row: wp.array[float],
+):
+    count = int(active_counts[0])
+    n_bins = values_row.shape[0]
+    idx = wp.tid()
+    while idx < count:
+        pair = int(active_vt[idx])
+        v_id = int(vertices[pair])
+        face = int(face_ids[pair])
+        point = x[v_id]
+        ids = wp.vec4i(v_id, faces[face, 0], faces[face, 1], faces[face, 2])
+        hit, separation, bary = _vt_cull_and_closest(point, x[ids[1]], x[ids[2]], x[ids[3]], radius)
+        if hit:
+            weights = wp.vec4(1.0, -bary[0], -bary[1], -bary[2])
+            _scatter_contact_energy_and_gradient(
+                separation, ids, weights, x, current,
+                radius, stiffness, friction, epsilon, idx % n_bins, gradient, values_row)
+        idx += stride
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def cloth_ee_total_energy_grad(
+    x: wp.array[wp.vec3], current: wp.array[wp.vec3], edges: wp.array2d[wp.int32],
+    first_edges: wp.array[wp.int32], second_edges: wp.array[wp.int32],
+    radius: float, stiffness: float, friction: float, epsilon: float, edge_epsilon: float,
+    active_ee: wp.array[wp.int32], active_counts: wp.array[wp.int32],
+    stride: int, gradient: wp.array[wp.vec3], values_row: wp.array[float],
+):
+    count = int(active_counts[1])
+    n_bins = values_row.shape[0]
+    idx = wp.tid()
+    while idx < count:
+        row = int(active_ee[idx])
+        first, second = int(first_edges[row]), int(second_edges[row])
+        ids = wp.vec4i(edges[first, 0], edges[first, 1], edges[second, 0], edges[second, 1])
+        hit, separation, st = _ee_cull_and_closest(
+            x[ids[0]], x[ids[1]], x[ids[2]], x[ids[3]], radius, edge_epsilon)
+        if hit:
+            weights = wp.vec4(1.0 - st[0], st[0], st[1] - 1.0, -st[1])
+            _scatter_contact_energy_and_gradient(
+                separation, ids, weights, x, current,
+                radius, stiffness, friction, epsilon, idx % n_bins, gradient, values_row)
         idx += stride
 
 

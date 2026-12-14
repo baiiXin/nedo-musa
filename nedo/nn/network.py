@@ -3,8 +3,10 @@ import math
 
 import torch
 from torch import nn
+from torch.autograd.function import once_differentiable
 
 from ..state import History
+from .musa_csr import load_musa_csr_ext, musa_csr_neighbor_mean
 
 MIN_LOG_SCALE = -20.0
 
@@ -42,6 +44,19 @@ def node_features(
 
 
 def packed_node_features(*, gradient, history, pinned, lengths, node_ids):
+    if gradient.device.type == "musa" and gradient.dtype == torch.float32:
+        ext = load_musa_csr_ext()
+        g_c = gradient.detach().contiguous()
+        lg_c = history.last_gradient.contiguous()
+        lu_c = history.last_update.contiguous()
+        ls_c = history.log_scale.contiguous()
+        pin_c = pinned.contiguous()
+        len_c = lengths.contiguous()
+        features = torch.empty((g_c.size(0), 9), dtype=torch.float32, device=g_c.device)
+        raw_gradient = torch.empty_like(g_c)
+        sp = int(torch.musa.current_stream(g_c.device).musa_stream)
+        ext.musa_packed_node_features(g_c, lg_c, lu_c, ls_c, pin_c, len_c, features, raw_gradient, sp)
+        return features, raw_gradient
     mask = pinned[:, None]
     raw_gradient = gradient.detach().masked_fill(mask, 0)
     tiny = torch.finfo(raw_gradient.dtype).tiny
@@ -68,7 +83,23 @@ class MeshGraph:
         row_ptr = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
         return cls(neighbors, row_ptr)
 
+    def i32_csr(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.neighbors.dtype == torch.int32 and self.row_ptr.dtype == torch.int32:
+            return self.neighbors, self.row_ptr
+        nb = getattr(self, "_neighbors_i32", None)
+        rp = getattr(self, "_row_ptr_i32", None)
+        if nb is None or nb.device != self.neighbors.device:
+            nb = self.neighbors.to(torch.int32).contiguous()
+            rp = self.row_ptr.to(torch.int32).contiguous()
+            object.__setattr__(self, "_neighbors_i32", nb)
+            object.__setattr__(self, "_row_ptr_i32", rp)
+        return nb, rp
+
     def neighbor_mean(self, values):
+        if values.device.type == "musa":
+            nb, rp = self.i32_csr()
+            mean = musa_csr_neighbor_mean(values.flatten(1).float(), nb, rp)
+            return mean.to(values.dtype).reshape_as(values)
         mean = torch.nn.functional.embedding_bag(
             self.neighbors, values.flatten(1).float(), self.row_ptr,
             mode="mean", include_last_offset=True)
@@ -98,19 +129,94 @@ class NormalizePackedBackward(torch.autograd.Function):
     @staticmethod
     def backward(ctx, gradient):
         lengths, node_ids = ctx.saved_tensors
+        if gradient.device.type == "musa" and gradient.dtype == torch.float32 and gradient.shape[-1] == 3:
+            ext = load_musa_csr_ext()
+            g_c = gradient.contiguous()
+            out = torch.empty_like(g_c)
+            sp = int(torch.musa.current_stream(g_c.device).musa_stream)
+            ext.musa_normalize_packed_bwd(g_c, lengths.contiguous(), out, sp)
+            return out, None, None
         peak = torch.segment_reduce(gradient.abs().amax(-1), "max", lengths=lengths, unsafe=True)
         scaled = gradient / torch.where(peak > 0, peak, 1.0)[node_ids, None]
         norm = torch.segment_reduce(scaled.square().sum(-1), "sum", lengths=lengths, unsafe=True).sqrt()
         return scaled / torch.where(norm > 0, norm, 1.0)[node_ids, None], None, None
 
 
+class _SegmentMean(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, hidden, lengths, node_ids):
+        denom = lengths.clamp_min(1).to(hidden.dtype)[:, None]
+        ctx.save_for_backward(denom, node_ids)
+        return torch.segment_reduce(hidden, "sum", lengths=lengths, axis=0, unsafe=True) / denom
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        denom, node_ids = ctx.saved_tensors
+        return (grad_out / denom)[node_ids], None, None
+
+
+class _BroadcastScaleMul(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, scale, direction, lengths, node_ids):
+        expanded = scale[node_ids]
+        ctx.save_for_backward(expanded, direction, lengths)
+        return expanded * direction
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        expanded, direction, lengths = ctx.saved_tensors
+        grad_scale = torch.segment_reduce(grad_out * direction, "sum", lengths=lengths, axis=0, unsafe=True)
+        return grad_scale, grad_out * expanded, None, None
+
+
+class _SplitKLinearFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight, bias):
+        orig_shape = x.shape
+        x2d = x.reshape(-1, orig_shape[-1]).contiguous()
+        y2d = torch.addmm(bias, x2d, weight.t()) if bias is not None else torch.mm(x2d, weight.t())
+        ctx.save_for_backward(x2d, weight)
+        ctx.has_bias = bias is not None
+        ctx.orig_shape = orig_shape
+        return y2d.reshape(*orig_shape[:-1], weight.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out):
+        x2d, weight = ctx.saved_tensors
+        out_f, in_f = weight.shape
+        g2d = grad_out.reshape(-1, out_f).contiguous()
+        n = x2d.shape[0]
+        grad_x = torch.mm(g2d, weight).reshape(ctx.orig_shape)
+        splits = 64 if max(in_f, out_f) >= 256 else 128
+        n_main = (n // splits) * splits
+        g_s = g2d[:n_main].reshape(splits, n_main // splits, out_f)
+        x_s = x2d[:n_main].reshape(splits, n_main // splits, in_f)
+        grad_w = torch.bmm(g_s.transpose(1, 2), x_s).sum(0)
+        grad_b = g_s.sum(dim=(0, 1)) if ctx.has_bias else None
+        if n_main < n:
+            grad_w = torch.addmm(grad_w, g2d[n_main:].t(), x2d[n_main:])
+            if grad_b is not None:
+                grad_b = grad_b + g2d[n_main:].sum(0)
+        return grad_x, grad_w, grad_b
+
+
+class _Linear(nn.Linear):
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if input.device.type == "musa" and torch.is_grad_enabled() and (input.numel() // input.shape[-1]) >= 4096:
+            return _SplitKLinearFn.apply(input, self.weight, self.bias)
+        return super().forward(input)
+
+
 class MeanGraphBlock(nn.Module):
     def __init__(self, width: int):
         super().__init__()
         self.norm1 = nn.LayerNorm(width)
-        self.projection = nn.Linear(width, width)
+        self.projection = _Linear(width, width)
         self.norm2 = nn.LayerNorm(width)
-        self.mlp = nn.Sequential(nn.Linear(width, 4 * width), nn.GELU(), nn.Linear(4 * width, width))
+        self.mlp = nn.Sequential(_Linear(width, 4 * width), nn.GELU(), _Linear(4 * width, width))
 
     def forward(self, x: torch.Tensor, graph: MeshGraph) -> torch.Tensor:
         mean = graph.neighbor_mean(self.norm1(x))
@@ -126,11 +232,11 @@ class LearnedOptimizer(nn.Module):
         self.width = width
         self.depth = depth
         self.initial_scale = initial_scale
-        self.input_encoder = nn.Sequential(nn.Linear(9, width), nn.SiLU(), nn.Linear(width, width))
+        self.input_encoder = nn.Sequential(_Linear(9, width), nn.SiLU(), _Linear(width, width))
         self.blocks = nn.ModuleList(MeanGraphBlock(width) for _ in range(depth))
         self.output_norm = nn.LayerNorm(width)
-        self.direction_head = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, 3))
-        self.scale_head = nn.Sequential(nn.Linear(width, width), nn.SiLU(), nn.Linear(width, 3))
+        self.direction_head = nn.Sequential(_Linear(width, width), nn.SiLU(), _Linear(width, 3))
+        self.scale_head = nn.Sequential(_Linear(width, width), nn.SiLU(), _Linear(width, 3))
         nn.init.zeros_(self.direction_head[-1].weight)
         nn.init.zeros_(self.direction_head[-1].bias)
         nn.init.zeros_(self.scale_head[-1].weight)
@@ -153,11 +259,10 @@ class LearnedOptimizer(nn.Module):
     def forward_packed(self, features, graph, previous_log_scale, lengths, node_ids):
         hidden, direction = self.encode(features, graph)
         direction = NormalizePackedBackward.apply(direction, lengths, node_ids)
-        pooled = hidden.new_zeros(lengths.shape[0], hidden.shape[1]).index_add(0, node_ids, hidden)
-        pooled = pooled / lengths.clamp_min(1)[:, None]
+        pooled = _SegmentMean.apply(hidden, lengths, node_ids)
         controller = NormalizeBackward.apply(self.scale_controller(pooled[:, None]))
         log_scale = (previous_log_scale + controller.to(previous_log_scale.dtype)).clamp_min(MIN_LOG_SCALE)
-        return log_scale.exp().squeeze(1)[node_ids] * direction, log_scale
+        return _BroadcastScaleMul.apply(log_scale.exp().squeeze(1), direction, lengths, node_ids), log_scale
 
     def encode(self, features: torch.Tensor, graph: MeshGraph) -> tuple[torch.Tensor, torch.Tensor]:
         dtype = self.input_encoder[0].weight.dtype

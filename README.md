@@ -19,7 +19,7 @@ Jingyu Zhou\*, Chenyang Zhou\*, Junjie Cao†, Miles Macklin, Anka He Chen†
 - **`muBLAS` FP16 TensorCore + 原生 C++ 融合图网络优化器**（`nedo/nn/musa_fused.py`）：以 `muBLAS` FP16 矩阵乘配合 6 个 384 线程（`3 × 128`-lane 硬件束）`mcc -O3` C++ 融合核与确定性两级 FP32 邻域均值归约替代高寄存器溢出的 Triton 图网络核，单次 GNN 迭代在 2.1 万顶点规模下从 `198.6 ms` 降至 **`1.18 ms`（提速 `168×`）**。
 - **128-lane 子线程束空间哈希碰撞检测**（`nedo/collision/musa_hash.py`）：宽相采用零 CUB 依赖的三趟 6-bit 稳定 18-bit 基数排序（100% 保持网格内 Morton 空间局部性且支持 `MUSAGraph` 全图捕获），窄相采用单硬件束 `8 行 × 16 连续通道` 无屏障并行与驻留 L2 的 8 字节 `uint2` 10-bit 保守量化包围盒预筛，`basketball` 单次完整空间哈希查询耗时仅 **`4.41 ms`**。
 - **16-bit 保守量化包围盒共享内存归约剔除与低寄存器弹性梯度**（`nedo/collision/musa_cull.py`）：以 128-bit `uint4` 向量化加载的 `0.122 mm` 保守量化包围盒配合 256 线程块共享内存原子归约压缩活跃接触对，并以低寄存器原生 C++ 核计算布料拉伸与铰链弯曲梯度，与 Warp 原版数值逐位一致（`dat_pos_err = 0.0`）。
-- **硬件条件图驻留求解与图捕获训练**（`nedo/solver/graph.py`、`nedo/train/`）：完整适配 MUSA 硬件条件图（`WHILE` / `IF` 节点）多步驻留推理及 `TrainingBatch`（前向/反向 `MUSAGraph`）+ `Muon` / `AdamW` 自监督训练闭环，同时在 CUDA 设备上保持完整向后兼容。
+- **硬件条件图驻留求解与全图捕获高速训练**（`nedo/solver/graph.py`、`nedo/nn/musa_csr.py`、`nedo/train/`）：完整适配 MUSA 硬件条件图（`WHILE` / `IF` 节点）多步驻留推理；针对训练路径实现零原子对称 CSR 邻域均值前反向核、单线程块分段特征/梯度归一化融合核、64/128 路 Split-K 线性层权重梯度、两趟量化包围盒裁剪 `BatchedEnergy` 以及 `MUSAGraph` 全图捕获 3D 批处理 `Muon` + `AdamW` 优化器，官方 `train.yaml`（`batch_size=8`）单卡稳态达 **`~32–47 ms/step`**（500,000 步完整训练仅需 **`~4.5–5.5 小时`**），同时在 CUDA 设备上保持完整向后兼容。
 
 ## 环境安装
 
@@ -40,7 +40,7 @@ python -m pip install numpy scipy PyYAML trimesh smplx
 python -m pip install pyvista imageio-ffmpeg
 ```
 
-首次运行推理或训练时，`nedo/nn/musa_fused.py`、`nedo/collision/musa_hash.py` 与 `nedo/collision/musa_cull.py` 会通过 `mcc -O3` 自动即时编译并按 SHA-256 缓存至 `~/.cache/nedo_musa_ext/`。
+首次运行推理或训练时，`nedo/nn/musa_fused.py`、`nedo/nn/musa_csr.py`、`nedo/collision/musa_hash.py` 与 `nedo/collision/musa_cull.py` 会通过 `mcc -O3` 自动即时编译并按 SHA-256 缓存至 `~/.cache/nedo_musa_ext/`。
 
 ## 推理运行
 
@@ -188,7 +188,7 @@ python prepare_data.py --config train.yaml
 
 ### 启动训练
 
-训练流程自动启用 `TrainingBatch` 前向/反向 `MUSAGraph` 图捕获与 `Muon` + `AdamW` 优化器（MTT S4000 单层服装 `batch_size=4` 稳态约 `285 ms/step`，多/双层混合 `6.8 万` 顶点/步约 `497 ms/step`）：
+训练流程自动启用 `TrainingBatch` 前向/反向 `MUSAGraph` 静态分桶图捕获、零原子 CSR 图聚合、Split-K 线性层反向与 `MUSAGraph` 版 3D 批处理 `Muon` + `AdamW` 优化器（单卡 MTT S4000 在官方 `train.yaml` `batch_size=8`、15 件服装平均 `~4.15 万` 顶点/步配置下，前期高频重置阶段约 **`47 ms/step`**，长序列稳态阶段约 **`32 ms/step`**，完整 500,000 步训练约 **`4.5–5.5 小时`**）：
 
 ```bash
 python train.py --config train.yaml --output outputs/train
@@ -206,7 +206,7 @@ nedo-musa/
 ├── nedo/               # 核心求解器与网络实现
 │   ├── collision/      # MUSA 子束空间哈希 (musa_hash.py)、量化包围盒剔除 (musa_cull.py)、人体 BVH 与 DAT
 │   ├── energy/         # 布料/四面体弹性势能、接触摩擦与缝合约束
-│   ├── nn/             # 图网络与 muBLAS FP16 + MUSA C++ 融合优化器 (musa_fused.py)
+│   ├── nn/             # 图网络、推理融合核 (musa_fused.py) 与训练零原子 CSR/特征融合核 (musa_csr.py)
 │   ├── solver/         # 求解器与硬件条件图 (MUSAGraph / CUDAGraph)
 │   └── train/          # 自监督训练循环、图捕获批处理、数据集与 SMPL 工具
 ├── config.yaml         # 默认物理与求解器配置
