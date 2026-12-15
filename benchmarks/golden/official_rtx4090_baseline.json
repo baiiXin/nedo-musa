@@ -1,0 +1,230 @@
+{
+  "reference": "Official zhojyu/nedo (main@8124a20), exclusive NVIDIA GeForce RTX 4090 (24 GB), Warm-JIT",
+  "weights": "checkpoints/2026-12-05.pt",
+  "training_500k": {
+    "steps": 500000,
+    "batch_size": 8,
+    "wall_seconds": 2902.61,
+    "steady_ms_per_step": 5.668
+  },
+  "groups": {
+    "fast_12": {
+      "cases": [
+        "two-layers",
+        "jump",
+        "ballet",
+        "sphere",
+        "twist",
+        "franka",
+        "rumba",
+        "squishy-ball",
+        "teapot-random",
+        "teapot-flat",
+        "beam-mass-ratio",
+        "beam-stiffness-ratio"
+      ],
+      "steps": 38353,
+      "warm_sim_s": 70.71,
+      "mean_edge_p99_final": 1.2091
+    },
+    "heavy_3": {
+      "cases": [
+        "basketball",
+        "breakdancing",
+        "kick"
+      ],
+      "steps": 24952,
+      "warm_sim_s": 234.8,
+      "mean_edge_p99_final": 1.1866
+    },
+    "all_15": {
+      "cases": [
+        "two-layers",
+        "jump",
+        "ballet",
+        "sphere",
+        "twist",
+        "franka",
+        "rumba",
+        "squishy-ball",
+        "teapot-random",
+        "teapot-flat",
+        "beam-mass-ratio",
+        "beam-stiffness-ratio",
+        "basketball",
+        "breakdancing",
+        "kick"
+      ],
+      "steps": 63305,
+      "warm_sim_s": 305.51,
+      "mean_edge_p99_final": 1.2046
+    }
+  },
+  "cases": {
+    "two-layers": {
+      "group": "Fast-12",
+      "domain": "Cloth",
+      "steps": 4040,
+      "iters": 5,
+      "edges": 68473,
+      "warm_sim_s": 8.24,
+      "steady_ms_step": 1.823,
+      "edge_p99_final": 1.212,
+      "edge_p99_mean": 1.1925
+    },
+    "jump": {
+      "group": "Fast-12",
+      "domain": "Cloth",
+      "steps": 2890,
+      "iters": 5,
+      "edges": 24938,
+      "warm_sim_s": 4.05,
+      "steady_ms_step": 1.163,
+      "edge_p99_final": 1.1232,
+      "edge_p99_mean": 1.1513
+    },
+    "ballet": {
+      "group": "Fast-12",
+      "domain": "Cloth",
+      "steps": 3870,
+      "iters": 5,
+      "edges": 61724,
+      "warm_sim_s": 10.35,
+      "steady_ms_step": 2.402,
+      "edge_p99_final": 1.1264,
+      "edge_p99_mean": 1.1524
+    },
+    "sphere": {
+      "group": "Fast-12",
+      "domain": "Cloth",
+      "steps": 1800,
+      "iters": 15,
+      "edges": 38000,
+      "warm_sim_s": 5.74,
+      "steady_ms_step": 2.7,
+      "edge_p99_final": 1.065,
+      "edge_p99_mean": 1.0689
+    },
+    "twist": {
+      "group": "Fast-12",
+      "domain": "Cloth",
+      "steps": 10801,
+      "iters": 10,
+      "edges": 7301,
+      "warm_sim_s": 13.89,
+      "steady_ms_step": 1.198,
+      "edge_p99_final": 1.7944,
+      "edge_p99_mean": 1.4254
+    },
+    "franka": {
+      "group": "Fast-12",
+      "domain": "Cloth",
+      "steps": 10140,
+      "iters": 5,
+      "edges": 19174,
+      "warm_sim_s": 8.94,
+      "steady_ms_step": 0.764,
+      "edge_p99_final": 1.0382,
+      "edge_p99_mean": 1.0419
+    },
+    "rumba": {
+      "group": "Fast-12",
+      "domain": "Cloth",
+      "steps": 1452,
+      "iters": 5,
+      "edges": 45098,
+      "warm_sim_s": 3.05,
+      "steady_ms_step": 1.356,
+      "edge_p99_final": 1.1449,
+      "edge_p99_mean": 1.1503
+    },
+    "squishy-ball": {
+      "group": "Fast-12",
+      "domain": "Tet",
+      "steps": 1200,
+      "iters": 15,
+      "edges": 211237,
+      "warm_sim_s": 11.3,
+      "steady_ms_step": 9.251,
+      "edge_p99_final": 1.0985,
+      "edge_p99_mean": 1.1024
+    },
+    "teapot-random": {
+      "group": "Fast-12",
+      "domain": "Tet",
+      "steps": 1200,
+      "iters": 30,
+      "edges": 3756,
+      "warm_sim_s": 2.47,
+      "steady_ms_step": 1.474,
+      "edge_p99_final": 1.0002,
+      "edge_p99_mean": 1.0056
+    },
+    "teapot-flat": {
+      "group": "Fast-12",
+      "domain": "Tet",
+      "steps": 480,
+      "iters": 5,
+      "edges": 3756,
+      "warm_sim_s": 1.07,
+      "steady_ms_step": 0.428,
+      "edge_p99_final": 1.0001,
+      "edge_p99_mean": 1.0014
+    },
+    "beam-mass-ratio": {
+      "group": "Fast-12",
+      "domain": "Tet",
+      "steps": 240,
+      "iters": 15,
+      "edges": 408,
+      "warm_sim_s": 0.8,
+      "steady_ms_step": 0.848,
+      "edge_p99_final": 1.0222,
+      "edge_p99_mean": 1.0221
+    },
+    "beam-stiffness-ratio": {
+      "group": "Fast-12",
+      "domain": "Tet",
+      "steps": 240,
+      "iters": 15,
+      "edges": 408,
+      "warm_sim_s": 0.81,
+      "steady_ms_step": 0.846,
+      "edge_p99_final": 1.8839,
+      "edge_p99_mean": 1.7697
+    },
+    "basketball": {
+      "group": "Heavy-3",
+      "domain": "Cloth",
+      "steps": 12260,
+      "iters": 20,
+      "edges": 62099,
+      "warm_sim_s": 86.41,
+      "steady_ms_step": 6.963,
+      "edge_p99_final": 1.1203,
+      "edge_p99_mean": 1.1812
+    },
+    "breakdancing": {
+      "group": "Heavy-3",
+      "domain": "Cloth",
+      "steps": 11240,
+      "iters": 15,
+      "edges": 41471,
+      "warm_sim_s": 50.47,
+      "steady_ms_step": 4.406,
+      "edge_p99_final": 1.3377,
+      "edge_p99_mean": 1.2516
+    },
+    "kick": {
+      "group": "Heavy-3",
+      "domain": "Cloth",
+      "steps": 1452,
+      "iters": 40,
+      "edges": 89141,
+      "warm_sim_s": 97.92,
+      "steady_ms_step": 67.3,
+      "edge_p99_final": 1.1017,
+      "edge_p99_mean": 1.1722
+    }
+  }
+}
