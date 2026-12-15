@@ -1,6 +1,6 @@
 # NeDO-MUSA
 
-**NeDO-MUSA** is a native **Moore Threads MUSA** implementation and architecture-level optimization of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo), developed and benchmarked on a **Moore Threads MTT S4000 (48 GB)** GPU. Compared against the official implementation on an **NVIDIA GeForce RTX 4090 (24 GB)**, **NeDO-MUSA** on a single **MTT S4000** keeps self-supervised training within **4.2×** (`34.99 ms/step` end-to-end across 500,000 steps in **4h51m**, `27.8–33.5 ms/step` steady-state vs. `8.39 ms/step` on RTX 4090) and full 15-scene simulation inference within **7.8×** (**7.2×** across the 14 standard scenes), matching official physical accuracy with **zero bad edges** across all 15 examples while preserving full CLI, YAML configuration, and `.pt` checkpoint compatibility.
+**NeDO-MUSA** is a native **Moore Threads MUSA** implementation and architecture-level optimization of [Neural Deformable Optimizer (NeDO)](https://github.com/zhojyu/nedo), developed and benchmarked on a **Moore Threads MTT S4000 (48 GB)** GPU. On a single **MTT S4000**, **NeDO-MUSA** completes full **500,000-step** self-supervised training in **4h51m** (`34.99 ms/step` end-to-end) and runs all 15 official simulation examples within **7.8×** (**7.2×** across the 14 standard scenes) of the official implementation on an **NVIDIA GeForce RTX 4090 (24 GB)**, matching official physical accuracy with **zero bad edges** across all 15 examples while preserving full CLI, YAML configuration, and `.pt` checkpoint compatibility.
 
 [Official NeDO Repo](https://github.com/zhojyu/nedo) | [Project Page](https://zhoujingyu.com/nedo/) | [Paper](https://zhoujingyu.com/nedo.pdf) | [Video (YouTube)](https://www.youtube.com/watch?v=L8yE6wU7ZVw) | [Video (BiliBili)](https://www.bilibili.com/video/BV1CiCwzBE62)
 
@@ -26,11 +26,11 @@
 
 ### 1. Self-Supervised Training (`train.yaml`, 500,000 Steps, `batch_size = 8`)
 
-| Metric | Official (NVIDIA RTX 4090) | Ours (Moore Threads MTT S4000) | Ratio vs. RTX 4090 |
-|---|---:|---:|---:|
-| Steady-State Step Latency | `8.39 ms/step` | `27.8–33.5 ms/step` | **`3.31×–3.99×`** |
-| 500k End-to-End Mean (incl. resets & checkpoints) | `~8.8 ms/step` (`~1h13m`) | `34.99 ms/step` (`4h51m34s`) | **`~4.0×` (`4.17×` vs. steady)** |
-| Trained Checkpoint Evaluation (All 15 Examples) | `15 / 15` pass (`0` bad edges) | `15 / 15` pass (`0` bad edges, mean `\|Δp99\| = 0.0064`) | Full quality parity |
+| Metric | Ours (Moore Threads MTT S4000, 48 GB) |
+|---|---:|
+| Full 500,000-Step Wall-Clock Time | **`4h 51m 34s`** (`17,494.4 s`, incl. `17,914` resets & `50` checkpoints) |
+| End-to-End Mean / Steady-State Latency | **`34.99 ms/step`** mean / **`27.8–33.5 ms/step`** steady-state |
+| Self-Trained Checkpoint (`weights_500000.pt`) | **`15 / 15`** official examples pass (`0` bad edges, mean `\|Δp99\| = 0.0064`) |
 
 ### 2. Simulation Inference Across All 15 Official Examples
 
